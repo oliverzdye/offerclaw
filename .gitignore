@@ -41,3 +41,35 @@
 .idea/
 .vs/
 
+# Runtime and local environment
+.DS_Store
+.venv/
+.vscode/
+__pycache__/
+*.pyo
+*.pyd
+
+# Project secrets and personal data
+auto_job_find/.env
+config/config.yaml
+config/applicant_profile.json
+data/
+logs/
+backend/data/
+
+# Browser and driver caches
+auto_job_find/.wdm/
+backend/data/chrome_profile/
+
+# Personal documents
+auto_job_find/resume/
+data/resumes/
+*.pdf
+
+# Frontend build and test artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+frontend/.DS_Store
+backend/.DS_Store

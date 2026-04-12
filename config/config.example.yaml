@@ -1,0 +1,131 @@
+anti_detect:
+  audio_noise: true
+  canvas_noise: true
+  disable_webdriver_flag: true
+  enhanced_stealth: true
+  human_like_scroll: true
+  random_delay: true
+  random_mouse_move: true
+  timezone_spoof: true
+  webgl_spoof: true
+apply:
+  ai:
+    api_key: ""
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    enabled: true
+    max_message_length: 300
+    model: qwen-max
+    profile_path: config/applicant_profile.json
+    temperature: 0.2
+  auto_greet: false
+  daily_limit: 5000
+  delay_between:
+    max: 15
+    min: 8
+  dry_run: false
+  greeting: "您好，我对这个职位很感兴趣，欢迎查看我的附件简历。"
+  hourly_limit: 8
+  job_timeout_seconds: 420
+  min_score: 40
+  require_confirmation: false
+  resume_file: ""
+  review_limit: 5
+  same_company_limit: 1
+browser:
+  attach_fallback_to_managed: true
+  debug_port_scan_range: 10
+  headless: false
+  implicit_wait_seconds: 1.0
+  page_load_timeout: 30
+  profile_directory: Default
+  proxy:
+    enabled: false
+    host: ''
+    password: ''
+    port: 8080
+    rotate_after_requests: 5
+    rotate_enabled: false
+    type: http
+    username: ''
+  remote_debugging_host: localhost
+  remote_debugging_port: 9222
+  use_existing_browser: false
+  user_agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+  user_data_dir: data/chrome_profile
+  window_size:
+    - 1920
+    - 1080
+filter:
+  blacklist:
+    companies: []
+    titles: []
+  education:
+    - 本科
+    - 硕士
+  experience:
+    max: 30
+    min: 0
+  keywords:
+    exclude:
+      - 外包
+      - 劳务
+      - 派遣
+    preferred:
+      - AI产品负责人
+      - AI产品总监
+      - AI产品经理
+    required:
+      - AI产品
+  salary_range:
+    max: 300
+    min: 60
+human_like:
+  bezier_curve_mouse: true
+  mouse_move_delay: 0.3
+  page_scroll_delay: 1
+  random_jitter: true
+  random_pause_max: 12
+  random_pause_min: 6
+  reading_time_max: 5
+  reading_time_min: 2
+  simulate_reading: true
+  wait_after_click: 8
+logging:
+  file: logs/boss_auto_apply.log
+  level: INFO
+  rotation: 10 MB
+schedule:
+  enabled: false
+  times:
+    - "09:00"
+    - "14:00"
+    - "18:00"
+search:
+  boss_http_stable_mode: false
+  city: '101010000'
+  city_name: 北京
+  default_job_preset_id: job_1
+  fast_fallback_on_security: false
+  job_presets:
+    - id: job_1
+      name: AI产品经理
+      keywords: AI产品经理
+    - id: job_2
+      name: AI产品总监
+      keywords: AI产品总监
+  keywords: AI产品经理
+  liepin_dialog_timeout_seconds: 7
+  liepin_pause_max: 4
+  liepin_pause_min: 2
+  liepin_refresh_wait_max: 4
+  liepin_refresh_wait_min: 2
+  liepin_resume_search_timeout_seconds: 9
+  max_pages: 21
+  page_delay:
+    max: 40
+    min: 20
+  refresh_wait_max: 7
+  refresh_wait_min: 4
+  security_verify_retry: 3
+  security_verify_wait_seconds: 180
+  strict_browser_search: true

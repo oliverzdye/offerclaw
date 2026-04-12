@@ -1,0 +1,50 @@
+{
+  "personal": {
+    "full_name": "你的姓名",
+    "email": "your.email@example.com",
+    "phone": "13800000000",
+    "location": "北京",
+    "linkedin_url": ""
+  },
+  "experience": {
+    "current_title": "AI产品负责人",
+    "years_total": 8,
+    "specializations": [
+      "大模型产品规划",
+      "AI应用落地",
+      "跨团队项目推进"
+    ]
+  },
+  "skills": {
+    "core": [
+      "AI产品设计",
+      "需求分析",
+      "LLM应用",
+      "数据驱动增长"
+    ],
+    "tools": [
+      "SQL",
+      "Figma",
+      "Python",
+      "Prompt Engineering"
+    ]
+  },
+  "highlights": [
+    "主导多个AI产品从0到1上线",
+    "具备复杂业务场景建模和指标拆解能力"
+  ],
+  "preferences": {
+    "job_titles": [
+      "AI产品经理",
+      "AI产品负责人"
+    ],
+    "locations": [
+      "北京",
+      "远程"
+    ],
+    "salary_min_k": 30
+  },
+  "documents": {
+    "resume_path": "auto_job_find/resume/你的简历.pdf"
+  }
+}

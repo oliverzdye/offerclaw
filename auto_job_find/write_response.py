@@ -186,7 +186,7 @@ def send_job_descriptions_to_chat(url, browser_type, label, assistant_id=None, v
 if __name__ == '__main__':
     url = "https://www.zhipin.com/web/geek/job-recommend?ka=header-job-recommend"
     browser_type = "chrome"
-    label = "iOS（深圳）"  # 想要选择的下拉菜单项
+    label = "AI产品总监（北京）,AI产品负责人（北京）"  # 想要选择的下拉菜单项
     if should_use_langchain():
         text = read_resumes()
         chunks = get_text_chunks(text)

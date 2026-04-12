@@ -1,6 +1,6 @@
 from langchain.document_loaders import DirectoryLoader, PyPDFLoader
 from langchain.text_splitter import CharacterTextSplitter
-from langchain.embeddings import OpenAIEmbeddings
+from langchain.embeddings import HuggingFaceEmbeddings
 from langchain.vectorstores import FAISS
 from langchain.chains import RetrievalQA
 from langchain.chat_models import ChatOpenAI
@@ -49,8 +49,7 @@ def get_text_chunks(text):
 
 # 向量化，并且返回向量存储库
 def get_vectorstore(text_chunks):
-    embeddings = OpenAIEmbeddings()
-    # embeddings = HuggingFaceInstructEmbeddings(model_name="hkunlp/instructor-xl")
+    embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
     vectorstore = FAISS.from_texts(texts=text_chunks, embedding=embeddings)
     return vectorstore
 
@@ -72,7 +71,7 @@ def generate_letter(vectorstore, job_description):
     question = "根据工作描述，寻找出简历里最合适的技能都有哪些?求职者的优势是什么?"
 
     PROMPT = PromptTemplate.from_template(langchain_prompt_template)
-    llm = ChatOpenAI(temperature=3, openai_api_base=OPENAI_BASE_URL, openai_api_key=OPENAI_API_KEY)
+    llm = ChatOpenAI(temperature=0.7, base_url=OPENAI_BASE_URL, openai_api_key=OPENAI_API_KEY, model="deepseek-chat")
     qa_chain = RetrievalQA.from_chain_type(
         llm, 
         retriever=vectorstore.as_retriever(),
