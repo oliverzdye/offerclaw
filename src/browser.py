@@ -95,7 +95,7 @@ class Browser:
         return "Edge" if self._is_edge() else "Chrome"
 
     def _profile_prefix(self) -> str:
-        return "autofinder_edge_" if self._is_edge() else "autofinder_chrome_"
+        return "mistfold_edge_" if self._is_edge() else "mistfold_chrome_"
 
     def _detect_chrome_major_version(self) -> Optional[int]:
         commands = [

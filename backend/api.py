@@ -546,7 +546,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="AutoFinder", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="MistFold", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # Existing ECS deployments use a separate OS user and a verified upstream per account.
 external_slot = os.getenv("OFFERCLAW_ECS_SLOT") == "1"
 if not external_slot:

@@ -1,10 +1,10 @@
-.autofinder-brand {display:flex;align-items:center;gap:12px;color:var(--text-primary)}
-.autofinder-brand img {width:42px;height:42px}
-.autofinder-brand strong {display:block;font:600 24px/1.2 var(--font-display);letter-spacing:-.02em}
-.autofinder-brand small {display:block;font-size:12px;line-height:1.2;margin-top:2px;color:var(--text-tertiary)}
+.mistfold-brand {display:flex;align-items:center;gap:12px;color:var(--text-primary)}
+.mistfold-brand img {width:42px;height:42px}
+.mistfold-brand strong {display:block;font:600 24px/1.2 var(--font-display);letter-spacing:-.02em}
+.mistfold-brand small {display:block;font-size:12px;line-height:1.2;margin-top:2px;color:var(--text-tertiary)}
 .welcome {min-height:100dvh;display:grid;place-items:center;padding:40px 20px;background:radial-gradient(ellipse at 50% 12%,#10333588,transparent 58%)}
 .welcome section {width:min(100%,400px);min-width:0}
-.welcome .autofinder-brand {justify-content:center;margin-bottom:28px}
+.welcome .mistfold-brand {justify-content:center;margin-bottom:28px}
 .welcome form {padding:32px;background:var(--bg-base);border:1px solid var(--border-default);border-radius:24px;box-shadow:0 24px 50px #0005}
 .welcome h1 {font-size:23px;margin-bottom:8px}
 .welcome form>p {color:var(--text-secondary);margin-bottom:24px}

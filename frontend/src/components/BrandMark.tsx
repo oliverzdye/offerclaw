@@ -23,8 +23,8 @@ export default function BrandMark({
       style={{ width: size, height: size }}
     >
       <img
-        src={import.meta.env.BASE_URL + 'autofinder-logo.svg'}
-        alt="AutoFinder"
+        src={import.meta.env.BASE_URL + 'mistfold-logo.svg'}
+        alt="MistFold"
         className={clsx('block object-contain', imgClassName)}
         style={{ width: size * 0.62, height: size * 0.62 }}
       />

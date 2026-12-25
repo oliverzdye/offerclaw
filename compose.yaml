@@ -1,5 +1,5 @@
 x-app: &app
-  image: autofinder:local
+  image: mistfold:local
   build: .
   restart: unless-stopped
 

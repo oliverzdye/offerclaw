@@ -1,10 +1,10 @@
 import { expect, test } from '@playwright/test'
 
-test.describe('AutoFinder E2E Smoke', () => {
+test.describe('MistFold E2E Smoke', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/dashboard')
-    await expect(page).toHaveTitle('AutoFinder · 日常工作台')
-    await expect(page.getByText('AutoFinder', { exact: true })).toBeVisible()
+    await expect(page).toHaveTitle('MistFold · 日常工作台')
+    await expect(page.getByText('MistFold', { exact: true })).toBeVisible()
     await expect(page.locator('body')).not.toContainText(/求职|简历|岗位|投递|直聘|猎聘/)
     await page.getByRole('button', { name: '注册账号' }).click()
     await page.getByLabel('邮箱', { exact: true }).fill(`test-${Date.now()}@example.org`)

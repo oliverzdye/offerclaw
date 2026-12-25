@@ -1,9 +1,9 @@
 ---
-name: autofinder
+name: mistfold
 description: 自动化 BOSS 直聘职位筛选与投递。优先使用本地浏览器状态和已审核招呼语，并支持 dry-run、人工确认、最低分阈值等安全门控。
 ---
 
-# AutoFinder
+# MistFold
 
 用于在 BOSS 直聘上执行自动化投递，优先保证可控与真实性。
 

@@ -1,6 +1,6 @@
-# AutoFinder · 日常工作台
+# MistFold · 日常工作台
 
-AutoFinder 将搜索、筛选、确认和历史记录放在同一个工作台。使用固定招呼语即可运行，自动生成招呼语是可选功能。
+MistFold 将搜索、筛选、确认和历史记录放在同一个工作台。使用固定招呼语即可运行，自动生成招呼语是可选功能。
 
 当前仓库按“公开代码 + 本地私有配置”组织：
 - 代码、前后端页面、模板配置会进入 Git
@@ -21,7 +21,7 @@ AutoFinder 将搜索、筛选、确认和历史记录放在同一个工作台。
 - `src/browser_actions.py`：通用浏览器动作执行器（OpenClaw 风格）
 - `config/config.example.yaml`：运行配置模板
 - `config/applicant_profile.template.json`：候选人画像模板
-- `skills/autofinder/SKILL.md`：技能说明（OpenClaw 风格）
+- `skills/mistfold/SKILL.md`：技能说明（OpenClaw 风格）
 - `frontend/`：前端工作台
 - `backend/api.py`：后端 API
 
@@ -70,7 +70,7 @@ npm run dev
 
 ## ECS 子路径部署
 
-发布至 `/autofinder/` 时，在前端目录执行 `VITE_LIEPIN_ONLY=true VITE_CLOUD_APPLY_UNAVAILABLE=true npm run build -- --base=/autofinder/`。同步更新前端产物、后端、账号服务和 Nginx 配置。部署脚本会将 `flight.jpg` 和 `favicon.svg` 安装到 `/opt/autojobfind/public/`，供登录页加载。旧入口会跳转到新首页，首次访问需要重新登录。
+发布至 `/mistfold/` 时，在前端目录执行 `VITE_LIEPIN_ONLY=true VITE_CLOUD_APPLY_UNAVAILABLE=true npm run build -- --base=/mistfold/`。同步更新前端产物、后端、账号服务和 Nginx 配置。部署脚本会将 `flight.jpg` 和 `favicon.svg` 安装到 `/opt/autojobfind/public/`，供登录页加载。旧入口会跳转到新首页，首次访问需要重新登录。
 
 ## 命令行配置（可选）
 

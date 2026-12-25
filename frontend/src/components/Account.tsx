@@ -4,7 +4,7 @@ import { Brand } from './Brand'
 import './account.css'
 
 const base = import.meta.env.BASE_URL + 'api/auth/'
-const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('autofinder-account') : null
+const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('mistfold-account') : null
 if (channel) channel.onmessage = () => window.location.reload()
 window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload() })
 

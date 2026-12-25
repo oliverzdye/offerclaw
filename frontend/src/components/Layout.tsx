@@ -117,7 +117,7 @@ export default function Layout({ email }: { email: string }) {
   }, [])
   return <div className="workspace">
     <header className="app-header"><div className="header-inner">
-      <Link to="/dashboard" className="home-link" aria-label="AutoFinder 首页"><Brand subtitle/></Link>
+      <Link to="/dashboard" className="home-link" aria-label="MistFold 首页"><Brand subtitle/></Link>
       <button aria-label="快速前往" aria-keyshortcuts="Meta+k Control+k" className="jump-trigger" onClick={() => setModal('jump')}>
         <Search size={17}/><span>快速前往</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'}</kbd>
       </button>
