@@ -97,7 +97,7 @@ export default function AnalyticsDashboard() {
                 <div key={item.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
                   <div className="text-sm font-semibold text-slate-900">{item.job_title} · {item.company}</div>
                   <div className="mt-1 text-xs text-slate-600">
-                    原因: {item.error_message || item.message || '无详细失败原因'}
+                    {item.failure_hint || '请先核对平台上的投递记录。'}
                   </div>
                 </div>
               ))

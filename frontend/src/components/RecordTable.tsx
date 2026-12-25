@@ -3,10 +3,11 @@ import { Check, ChevronRight, ExternalLink, MessageSquare, Send, X } from 'lucid
 import { Link } from 'react-router-dom'
 import type { ReviewRecord } from '../types'
 import { recordPlatform, readOnly, type useRecordActions } from './RecordActions'
-import { platforms } from './RecordViews'
+import MatchDetails from './MatchDetails'
+import { platforms, platformText } from '../platforms'
 
 export const statuses = {
-  success: '投递成功', failed: '投递失败', pending: '待确认', approved: '已确认待投递',
+  success: '投递成功', failed: '投递失败', unconfirmed: '待核实', pending: '待确认', approved: '已确认待投递',
   rejected: '已忽略', skipped: '已跳过', dry_run: '模拟投递',
 }
 
@@ -31,13 +32,18 @@ function Score({ value }: { value: number | null }) {
   const width = Math.min(100, Math.max(0, value))
   return (
     <span className="record-score">
-      <span aria-hidden><i style={{ width: width + '%', backgroundColor: width >= 80 ? '#159779' : undefined }} /></span>
+      <span aria-hidden><i style={{ width: width + '%', backgroundColor: width >= 80 ? 'var(--accent-success)' : undefined }} /></span>
       {value.toFixed(1)}
     </span>
   )
 }
 
-function RecordDetail({ record, close, send }: { record: ReviewRecord; close: () => void; send?: () => void }) {
+function RecordDetail({ record: initial, close, send, verify, onUpdate }: {
+  record: ReviewRecord; close: () => void; send?: () => void; verify?: () => void; onUpdate: (row: ReviewRecord) => void
+}) {
+  const [updated, setUpdated] = useState<ReviewRecord>()
+  const [editing, setEditing] = useState(false)
+  const record = updated || initial
   const ref = useRef<HTMLDialogElement>(null)
   const platform = recordPlatform(record.job_url)
   const pending = record.status === 'pending'
@@ -65,6 +71,9 @@ function RecordDetail({ record, close, send }: { record: ReviewRecord; close: ()
             <div><dt>所属平台</dt><dd>{platform ? platforms[platform] : '—'}</dd></div>
             <div><dt>记录时间</dt><dd>{dateTime(record.applied_at)}</dd></div>
           </dl>
+          {record.status === 'unconfirmed' && <p>尚未收到明确的发送回执。请在 LP 核对投递记录或聊天中的简历卡片，系统不会重复发送。</p>}
+          {record.status === 'failed' && record.failure_hint && <p>{platformText(record.failure_hint)}</p>}
+          <MatchDetails record={record} onEditing={setEditing} onUpdate={row=>{ setUpdated(row); onUpdate(row) }}/>
           {pending && record.message && <div className="record-message"><p>招呼语</p>{record.message}</div>}
           {record.status === 'dry_run' && <p>模拟投递不会向招聘方发送消息或简历。</p>}
           {!platform && ['pending', 'approved', 'failed'].includes(record.status) && <p>此记录缺少有效的职位链接，暂时无法投递。</p>}
@@ -75,7 +84,9 @@ function RecordDetail({ record, close, send }: { record: ReviewRecord; close: ()
               职位原文 <ExternalLink size={15} />
             </a>
           )}
-          {send && !readOnly ? (
+          {editing ? null : verify && !readOnly ?
+            <button className="btn btn-primary" onClick={() => { close(); verify() }}>标记已投递</button>
+            : send && !readOnly ? (
             <button className="btn btn-primary" onClick={() => { close(); send() }}>
               {record.status === 'failed' ? '再次投递' : pending ? '通过并投递' : '开始投递'}
             </button>
@@ -89,6 +100,7 @@ function RecordDetail({ record, close, send }: { record: ReviewRecord; close: ()
 }
 
 type Props = {
+  onUpdate: (row: ReviewRecord) => void
   rows: ReviewRecord[]
   allRows?: ReviewRecord[]
   selectionPlatform?: string
@@ -104,7 +116,7 @@ type Props = {
 }
 
 export default function RecordTable({
-  rows, allRows = rows, selectionPlatform, linkedDetail, count, scope, selected, onSelect, onSelectAll, actions, disabled, pages,
+  onUpdate, rows, allRows = rows, selectionPlatform, linkedDetail, count, scope, selected, onSelect, onSelectAll, actions, disabled, pages,
 }: Props) {
   const [opened, setDetail] = useState<ReviewRecord | null>(null)
   const detail = linkedDetail?.record || opened
@@ -202,7 +214,8 @@ export default function RecordTable({
                   </div>
                 </td>
                 <td className="record-salary">{row.salary || '薪资未注明'}</td>
-                <td className="record-rating"><span>匹配分 </span><Score value={row.score} /></td>
+                <td className="record-rating"><span>匹配分 </span><Score value={row.score} />
+                  {row.match && row.match.ceiling < 100 && <small>初评</small>}</td>
                 <td className="record-source">
                   {review ? (platform && row.job_url
                     ? <a className="record-link" href={row.job_url} target="_blank" rel="noreferrer">
@@ -249,7 +262,9 @@ export default function RecordTable({
         </div>
       )}
       {detail && (
-        <RecordDetail record={detail} close={linkedDetail?.close || (() => setDetail(null))}
+        <RecordDetail key={detail.id} record={detail} onUpdate={onUpdate} close={linkedDetail?.close || (() => setDetail(null))}
+          verify={!disabledActions && detail.status === 'unconfirmed'
+            ? () => actions.verify(detail.id, [detail.company, detail.job_title].filter(Boolean).join(' · ')) : undefined}
           send={!disabledActions && recordPlatform(detail.job_url) &&
             (review || detail.status === 'failed' || detail.status === 'approved') ? () => decide([detail.id]) : undefined} />
       )}

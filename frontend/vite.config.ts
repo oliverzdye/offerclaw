@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-const port = process.env.DAYFOLD_TEST_PORT || '8000'
+const port = process.env.AUTOFINDER_TEST_PORT || '8000'
 
 export default defineConfig({
   plugins: [react()],

@@ -2,11 +2,11 @@ import { type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowRight, ChevronLeft, ChevronRight, Loader2, RefreshCw, Search } from 'lucide-react'
 import { readOnly } from './RecordActions'
+import { platforms } from '../platforms'
 import './records.css'
 
 export const pageSize = 15
 export const singleChannel = import.meta.env.VITE_LIEPIN_ONLY === 'true'
-export const platforms = { boss: 'BOSS 直聘', liepin: '猎聘' }
 
 export function RecordPage({ review, children }: { review?: boolean; children: ReactNode }) {
   return (
@@ -42,22 +42,22 @@ export function PlatformFilter({ value, onChange, disabled }: {
 function EmptyArt({ review }: { review: boolean }) {
   return (
     <svg aria-hidden="true" width="160" height="116" viewBox="0 0 160 116" fill="none" strokeLinecap="round" strokeLinejoin="round">
-      <ellipse cx="80" cy="101" rx="54" ry="5" fill="#eef2ff" />
-      <path d="M26 58a55 45 0 01109 2" stroke="#d9e2fe" strokeWidth="1.6" strokeDasharray="1 6" />
-      <path d="M50 48 94 30a6 6 0 018 3l15 36-64 20-9-31Z" fill="#d6e2ff" stroke="#afc5fe" strokeWidth="1.4" />
+      <ellipse cx="80" cy="101" rx="54" ry="5" fill="var(--bg-base)" />
+      <path d="M26 58a55 45 0 01109 2" stroke="var(--border-strong)" strokeWidth="1.6" strokeDasharray="1 6" />
+      <path d="M50 48 94 30a6 6 0 018 3l15 36-64 20-9-31Z" fill="var(--accent-primary-light)" stroke="var(--accent-border)" strokeWidth="1.4" />
       <g transform="rotate(-10 74 57)">
-        <rect x="46" y="21" width="56" height="70" rx="7" fill="white" stroke="#95b0f1" strokeWidth="1.8" />
-        <rect x="56" y="33" width="17" height="5" rx="2.5" fill="#7799ec" />
-        <path d="M58 48h33M58 57h27M58 66h33" stroke="#d3e0fc" strokeWidth="3.5" />
+        <rect x="46" y="21" width="56" height="70" rx="7" fill="var(--bg-elevated)" stroke="var(--accent-primary)" strokeWidth="1.8" />
+        <rect x="56" y="33" width="17" height="5" rx="2.5" fill="var(--accent-primary)" />
+        <path d="M58 48h33M58 57h27M58 66h33" stroke="var(--border-strong)" strokeWidth="3.5" />
       </g>
-      <path d="M34 67a5 5 0 015-6h21l8 9h21l8-9h21a5 5 0 015 6l-5 26a7 7 0 01-7 6H46a7 7 0 01-7-6Z" fill="#b9cfff" stroke="#7a9eec" strokeWidth="1.6" />
-      <path d="M39 68h18l8 9h27l8-9h17" stroke="#d9e6ff" strokeWidth="3" />
-      <circle cx="116" cy="83" r="17" fill="#315be3" stroke="white" strokeWidth="3" />
+      <path d="M34 67a5 5 0 015-6h21l8 9h21l8-9h21a5 5 0 015 6l-5 26a7 7 0 01-7 6H46a7 7 0 01-7-6Z" fill="#163d40" stroke="#248c87" strokeWidth="1.6" />
+      <path d="M39 68h18l8 9h27l8-9h17" stroke="#1e5d60" strokeWidth="3" />
+      <circle cx="116" cy="83" r="17" fill="var(--accent-primary)" stroke="var(--bg-deep)" strokeWidth="3" />
       {review
-        ? <path d="m109 83 5 5 9-10" stroke="white" strokeWidth="2.6" />
-        : <path d="M116 75v8l5 3" stroke="white" strokeWidth="2.6" />}
-      <path d="M120 18v10M115 23h10M21 65v6M18 68h6" stroke="#769cf1" strokeWidth="2" />
-      <circle cx="135" cy="50" r="3" fill="#b9ccff" />
+        ? <path d="m109 83 5 5 9-10" stroke="var(--bg-deep)" strokeWidth="2.6" />
+        : <path d="M116 75v8l5 3" stroke="var(--bg-deep)" strokeWidth="2.6" />}
+      <path d="M120 18v10M115 23h10M21 65v6M18 68h6" stroke="var(--accent-primary)" strokeWidth="2" />
+      <circle cx="135" cy="50" r="3" fill="var(--accent-primary)" />
     </svg>
   )
 }

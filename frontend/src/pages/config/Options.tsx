@@ -136,9 +136,9 @@ export function Delivery({ value, change, bossReview, ...resume }: Field<Apply> 
           hint={dry_run ? '模拟时不会发送消息或简历。保存后，当前任务后续的职位也将改为模拟，已发出的内容无法撤回。' : '当前为真实投递，可能向招聘方发送消息或简历。'} />
         <Toggle title="投递前先确认" value={require_confirmation} change={require_confirmation => patch({ require_confirmation })}
           hint={require_confirmation ? '匹配结果进入待确认列表，由你选择后再投递。'
-            : bossReview ? '猎聘匹配后自动投递，BOSS 直聘仍需确认。' : '匹配成功后自动投递，无需逐项确认。'} />
+            : bossReview ? 'LP 匹配后自动投递，BS 仍需确认。' : '匹配成功后自动投递，无需逐项确认。'} />
         {!dry_run && !require_confirmation && <p className="cfg-risk">
-          <AlertCircle size={16} />{bossReview ? '猎聘任务' : '任务'}启动后可能直接发送，请先检查简历和招呼语。
+          <AlertCircle size={16} />{bossReview ? 'LP 任务' : '任务'}启动后可能直接发送，请先检查简历和招呼语。
         </p>}
       </div>
       <div className="cfg-rule" />
@@ -149,12 +149,13 @@ export function Delivery({ value, change, bossReview, ...resume }: Field<Apply> 
           error={isWhole(value.min_score) && value.min_score <= 100 ? '' : '请填写 0 至 100 的整数'}
           change={min_score => patch({ min_score })} />
       </div>
-      <p className="cfg-hint -mt-3">每日上限{singleChannel ? '' : '按平台分别统计，'}填 0 使用平台默认值。匹配分范围为 0 至 100。</p>
-      <Range title="投递间隔（秒）" hint={singleChannel ? '每次投递后，在该范围内等待一段时间。' : 'BOSS 直聘有独立的间隔和频率限制。'}
+      <p className="cfg-hint -mt-3">每日上限{singleChannel ? '' : '按平台分别统计，'}填 0 使用平台默认值。未对照简历时初评最高 75 分，已对照简历但缺少职位描述时最高 85 分。</p>
+      <Range title="投递间隔（秒）" hint={singleChannel ? '每次投递后，在该范围内等待一段时间。' : 'BS 有独立的间隔和频率限制。'}
         value={value.delay_between} change={delay_between => patch({ delay_between })} />
     </section>
     <section className="cfg-section">
       <h2><FileText size={18} />简历与招呼语</h2>
+      <p className="cfg-hint">上传后会在本地重新评估待确认岗位。建议使用可复制文字的 PDF 或 DOCX，便于识别项目和技能。</p>
       <ResumeField filename={value.resume_file?.replace(/^[a-f0-9]{32}_/, '')} {...resume} />
       <div>
         <label className="block">

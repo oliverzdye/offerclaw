@@ -7,6 +7,13 @@ import { useStats } from '../contexts/StatsContext'
 import type { JobPreset } from '../types'
 import './layout.css'
 
+const phaseLabels: Record<string, string> = {
+  idle: '准备就绪', starting: '任务启动中', authenticating: '正在检查登录状态', waiting_login: '等待登录',
+  searching: '正在搜索', review_pending: '等待人工确认', applying_approved: '处理已确认事项',
+  applying: '正在投递', paused: '任务已暂停', stopped: '任务已停止', completed: '任务已完成',
+  interrupted: '任务已中断', running: '任务执行中',
+}
+
 const sections = [
   { path: '/dashboard', label: '工作台', icon: LayoutDashboard },
   { path: '/review', label: '待确认', icon: ListChecks },
@@ -93,7 +100,8 @@ function Guide({close}:{close:()=>void}) {
 
 export default function Layout({ email }: { email: string }) {
   const { pathname } = useLocation()
-  const { stats } = useStats()
+  const { stats, available } = useStats()
+  const phase = available === false ? '连接中断' : phaseLabels[stats.task_phase] || '准备就绪'
   const [modal, setModal] = useState<'jump'|'guide'|null>(null)
   const count = stats.pending_review_count
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
@@ -108,22 +116,35 @@ export default function Layout({ email }: { email: string }) {
     return () => document.removeEventListener('keydown', shortcut)
   }, [])
   return <div className="workspace">
-    <header className="rail">
-      <Link to="/dashboard" className="home-link" aria-label="Dayfold 首页"><Brand subtitle/></Link>
+    <header className="app-header"><div className="header-inner">
+      <Link to="/dashboard" className="home-link" aria-label="AutoFinder 首页"><Brand subtitle/></Link>
       <button aria-label="快速前往" aria-keyshortcuts="Meta+k Control+k" className="jump-trigger" onClick={() => setModal('jump')}>
         <Search size={17}/><span>快速前往</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'}</kbd>
       </button>
-      <nav aria-label="主导航">
-        {sections.map(({ path, label, icon: Icon }) => <NavLink key={path} to={path}>
-          <Icon size={19}/>{label}
-          {path === '/review' && count > 0 && <small>{count > 99 ? '99+' : count}</small>}
-          {path === '/dashboard' && stats.task_running && <i aria-label="任务运行中"/>}
-        </NavLink>)}
-      </nav>
       <button className="guide-trigger" onClick={() => setModal('guide')} aria-label="使用指南"><HelpCircle size={18}/><span>使用指南</span></button>
       <Logout email={email}/>
-    </header>
-    <main className="page-area"><Outlet context={email}/></main>
+      <div className="phase-label" data-active={stats.task_running}><i/>{phase}</div>
+    </div></header>
+    <div className="workspace-content">
+      <aside className="rail">
+        <section className="rail-summary">
+          <div>当前阶段</div>
+          <strong>{phase}</strong>
+          <dl>
+            <div><dt>本轮成功</dt><dd>{stats.current_session_success_count}</dd></div>
+            <div><dt>剩余待确认</dt><dd>{count}</dd></div>
+          </dl>
+        </section>
+        <nav aria-label="主导航">
+          {sections.map(({ path, label, icon: Icon }) => <NavLink key={path} to={path}>
+            <Icon size={19}/>{label}
+            {path === '/review' && count > 0 && <small>{count > 99 ? '99+' : count}</small>}
+            {path === '/dashboard' && stats.task_running && <i aria-label="任务运行中"/>}
+          </NavLink>)}
+        </nav>
+      </aside>
+      <main className="page-area"><Outlet context={email}/></main>
+    </div>
     {modal === 'jump' && <QuickJump close={() => setModal(null)}/>}
     {modal === 'guide' && <Guide close={() => setModal(null)}/>}
   </div>

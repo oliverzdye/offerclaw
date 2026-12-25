@@ -3,10 +3,12 @@ export interface Stats {
   today_applied: number
   success_count: number
   failed_count: number
+  unconfirmed_count: number
   task_running: boolean
   task_paused: boolean
   task_phase: string
   task_message: string
+  manual_search_url?: string | null
   waiting_for_login: boolean
   current_platform: 'boss' | 'liepin'
   pending_review_count: number
@@ -26,7 +28,15 @@ export interface ApplyRecord {
   message: string | null
   job_url: string | null
   applied_at: string
-  error_message: string | null
+  failure_hint?: string
+  match?: {
+    ceiling: number
+    threshold: number
+    has_resume: boolean
+    has_jd: boolean
+    parts: {label:string; reason:string; points:number; limit:number}[]
+    gaps: string[]
+  }
 }
 
 export interface LogEntry {
@@ -51,6 +61,7 @@ export interface TaskConfig {
 }
 
 export interface JobPreset {
+  liepin_links?: string[]
   id: string
   name: string
   keywords: string
@@ -115,15 +126,4 @@ export interface BrowserActionsResponse {
   results: BrowserActionResult[]
 }
 
-export interface ReviewRecord {
-  id: number
-  job_title: string
-  company: string
-  salary: string | null
-  location: string | null
-  score: number | null
-  status: string
-  message: string | null
-  job_url: string | null
-  applied_at: string
-}
+export type ReviewRecord = ApplyRecord

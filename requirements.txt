@@ -7,3 +7,5 @@ loguru>=0.7.0
 openai>=1.40.0
 python-dotenv>=1.0.0
 webdriver-manager>=4.0
+
+pymupdf>=1.26.5,<2

@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.request
 import math
+from urllib.parse import urlsplit
 from typing import Optional, Tuple, List
 
 from loguru import logger
@@ -33,6 +34,8 @@ class Browser:
     def __init__(self, config: dict):
         self.config = config
         self.browser_config = config.get("browser", {})
+        platform = str(config.get("search", {}).get("platform") or "").strip().lower()
+        self._liepin = platform in {"liepin", "lp"}
         self.browser_type = str(
             self.browser_config.get("browser_type", "chrome")
         ).strip().lower()
@@ -92,7 +95,7 @@ class Browser:
         return "Edge" if self._is_edge() else "Chrome"
 
     def _profile_prefix(self) -> str:
-        return "dayfold_edge_" if self._is_edge() else "dayfold_chrome_"
+        return "autofinder_edge_" if self._is_edge() else "autofinder_chrome_"
 
     def _detect_chrome_major_version(self) -> Optional[int]:
         commands = [
@@ -190,16 +193,7 @@ class Browser:
         self._mark_clean_exit_file(local_state_path, "profile")
         self._mark_clean_exit_file(local_state_path, "browser")
 
-    def _create_options(
-        self,
-        profile_root: Optional[str] = None,
-        profile_directory: Optional[str] = None,
-    ) -> Options:
-        options = Options()
-        if self.browser_config.get("headless"):
-            options.add_argument("--headless=new")
-        window_size = self.browser_config.get("window_size", [1920, 1080])
-        options.add_argument(f"--window-size={window_size[0]},{window_size[1]}")
+    def _add_boss_chrome_options(self, options: Options):
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--disable-gpu")
@@ -250,6 +244,25 @@ class Browser:
 
         options.add_argument("--disable-features=MediaFoundation")
 
+        user_agent = self.browser_config.get("user_agent")
+        if user_agent:
+            options.add_argument(f"--user-agent={user_agent}")
+
+    def _create_options(
+        self,
+        profile_root: Optional[str] = None,
+        profile_directory: Optional[str] = None,
+    ) -> Options:
+        options = Options()
+        if self.browser_config.get("headless"):
+            options.add_argument("--headless=new")
+        window_size = self.browser_config.get("window_size", [1920, 1080])
+        options.add_argument(f"--window-size={window_size[0]},{window_size[1]}")
+        # Liepin's login page can navigate to about:blank with the BOSS
+        # overrides. Use native Chrome settings and leave page APIs intact.
+        if not self._liepin:
+            self._add_boss_chrome_options(options)
+
         if self.proxy_enabled and self.proxy_host:
             proxy_str = f"{self.proxy_type}://"
             if self.proxy_username and self.proxy_password:
@@ -276,10 +289,6 @@ class Browser:
                 options.add_argument(
                     f"--profile-directory={effective_profile_directory}"
                 )
-
-        user_agent = self.browser_config.get("user_agent")
-        if user_agent:
-            options.add_argument(f"--user-agent={user_agent}")
 
         configured_binary = (self.browser_config.get("binary_location") or "").strip()
         if configured_binary:
@@ -445,6 +454,8 @@ class Browser:
             return driver
 
     def _inject_stealth_script(self, driver):
+        if self._liepin:
+            return
         try:
             from .stealth_enhanced import STEALTH_SCRIPT_ENHANCED
 
@@ -683,7 +694,8 @@ class Browser:
         attempts = []
         if self.user_data_dir:
             configured_root = os.path.abspath(os.path.expanduser(self.user_data_dir))
-            self._cleanup_profile_locks(configured_root)
+            if not self._liepin:
+                self._cleanup_profile_locks(configured_root)
             attempts.append(
                 {
                     "label": "配置资料目录",
@@ -693,15 +705,19 @@ class Browser:
                 }
             )
 
-        temp_root = tempfile.mkdtemp(prefix=self._profile_prefix())
-        attempts.append(
-            {
-                "label": "临时资料目录",
-                "profile_root": temp_root,
-                "profile_directory": None,
-                "ephemeral": True,
-            }
-        )
+        # Let Chrome manage the account lock. A temporary profile would
+        # silently discard the login when switching back from manual login.
+        temp_root = None
+        if not (self._liepin and self.user_data_dir):
+            temp_root = tempfile.mkdtemp(prefix=self._profile_prefix())
+            attempts.append(
+                {
+                    "label": "临时资料目录",
+                    "profile_root": temp_root,
+                    "profile_directory": None,
+                    "ephemeral": True,
+                }
+            )
 
         last_error = None
         for attempt in attempts:
@@ -722,13 +738,14 @@ class Browser:
                     )
                     self.driver = self._start_webdriver(options)
 
-                self._decorate_profile(profile_root, profile_directory)
+                if not self._liepin:
+                    self._decorate_profile(profile_root, profile_directory)
 
                 if ephemeral:
                     self._ephemeral_profile_dir = profile_root
                 else:
                     self._ephemeral_profile_dir = None
-                    if os.path.isdir(temp_root):
+                    if temp_root and os.path.isdir(temp_root):
                         shutil.rmtree(temp_root, ignore_errors=True)
                 last_error = None
                 break
@@ -769,6 +786,9 @@ class Browser:
         self.driver.set_page_load_timeout(self.wait_timeout)
         self.driver.implicitly_wait(max(0.0, self.implicit_wait_seconds))
         self._bind_task_window()
+        if self._liepin:
+            logger.info("浏览器初始化完成")
+            return
         try:
             self.driver.execute_cdp_cmd(
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -917,6 +937,18 @@ class Browser:
             logger.error(f"重建浏览器会话失败: {e}")
             return False
 
+    @staticmethod
+    def is_liepin_url(url: str) -> bool:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        return parsed.scheme == "https" and (host == "liepin.com" or host.endswith(".liepin.com"))
+
+    def open_liepin_login(self):
+        # The marketing homepage can leave a visible Chrome tab on about:blank.
+        # Keep an existing login or verification page intact.
+        if not self.is_liepin_url(self.get_current_url()):
+            self.open_url("https://www.liepin.com/user/login")
+
     def open_url(self, url: str):
         if not self.ensure_session():
             raise RuntimeError("浏览器会话初始化失败")
@@ -936,6 +968,25 @@ class Browser:
                 or "start.trafficmanager.net" in current_l
                 or current_l == "data:,"
             )
+
+        if self._liepin:
+            # Never replace a login/verification page or restart Chrome on
+            # navigation failure. A redirect can briefly report about:blank.
+            try:
+                self.driver.get(url)
+            except TimeoutException:
+                # Subresources may time out even when the login form is usable.
+                if self.driver.current_url != url:
+                    raise
+            try:
+                WebDriverWait(self.driver, min(self.wait_timeout, 5)).until(
+                    lambda driver: self.is_liepin_url(driver.current_url)
+                )
+            except TimeoutException as exc:
+                raise RuntimeError("猎聘页面未能打开，请检查网络后重试") from exc
+            self._bind_task_window()
+            self.random_delay(1, 2)
+            return
 
         for attempt in range(2):
             try:

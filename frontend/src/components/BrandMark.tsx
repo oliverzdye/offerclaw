@@ -23,8 +23,8 @@ export default function BrandMark({
       style={{ width: size, height: size }}
     >
       <img
-        src={import.meta.env.BASE_URL + 'dayfold-logo.svg'}
-        alt="Dayfold"
+        src={import.meta.env.BASE_URL + 'autofinder-logo.svg'}
+        alt="AutoFinder"
         className={clsx('block object-contain', imgClassName)}
         style={{ width: size * 0.62, height: size * 0.62 }}
       />

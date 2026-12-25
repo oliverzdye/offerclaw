@@ -13,7 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-PREFIX = "/dayfold"
+PREFIX = "/autofinder"
 COOKIE = "autojobfind_session"
 MAX_ACCOUNTS = 50
 SESSION_AGE = 7 * 86400
@@ -158,12 +158,12 @@ def page(register=False, message="", status=200, email=""):
     return HTMLResponse(f"""<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{heading} · Dayfold</title><link rel="icon" type="image/svg+xml" href="{PREFIX}/favicon.svg">
+<title>{heading} · AutoFinder</title><link rel="icon" type="image/svg+xml" href="{PREFIX}/favicon.svg">
 <style>{STYLE}</style></head>
 <body><main>
 <div class="art"><img src="{PREFIX}/flight.jpg" alt=""></div>
 <section><form method="post" action="{PREFIX}/account/{action}">
-<a class="brand" href="{PREFIX}/"><img src="{PREFIX}/favicon.svg" alt="">Dayfold</a>
+<a class="brand" href="{PREFIX}/"><img src="{PREFIX}/favicon.svg" alt="">AutoFinder</a>
 <h1>{heading}</h1><p>{intro}</p>
 <label for="email">邮箱</label>
 <div class="field">{MAIL}
@@ -264,5 +264,5 @@ def verify(request: Request):
 
 @app.get("/preview")
 def preview():
-    # Unauthenticated visitors can sign in directly from /dayfold/.
+    # Unauthenticated visitors can sign in directly from /autofinder/.
     return page()

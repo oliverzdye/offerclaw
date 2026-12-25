@@ -136,6 +136,49 @@ class Accounts(unittest.TestCase):
             self.client.post("/api/task/start", json={"keywords":"开发","city":"杭州","job_preset_id":"x","dry_run":False}).raise_for_status()
             self.assertTrue(queue.call_args.args[0].dry_run)
 
+    def test_rescore_keeps_application_state_and_private_inputs(self):
+        from src.job_filter import JobFilter
+        from test_matching import docx
+        space = self.register("match@example.org")
+        token = api._current.set(space)
+        try:
+            cfg = api.load_config()
+            cfg["search"]["keywords"] = "AI产品"
+            row = {"title":"AI产品经理", "job_title":"AI产品经理", "company":"测试公司",
+                   "message":"保留招呼语", "job_url":"https://www.liepin.com/a/234.shtml"}
+            JobFilter(cfg).score_job(row)
+            api.save_apply_records([row, dict(row, job_title="其他职位", score=45, status="approved",
+                                             job_url="https://www.liepin.com/a/235.shtml")])
+        finally:
+            api._current.reset(token)
+        def pending():
+            return self.client.get("/api/review/pending").json()["records"][0]
+        self.assertEqual(pending()["match"]["ceiling"], 75)
+        url = "/api/records/1/description"
+        jd = "搭建金融智能体项目并完成私有流程"
+        self.client.put(url, json={"description":jd}).raise_for_status()
+        self.assertEqual(self.client.get(url).json()["description"], jd)
+        self.client.post("/api/resume/upload", files={"file":("a.docx",docx("个人身份信息，负责AI金融智能体项目"))}).raise_for_status()
+        scored = pending()
+        self.assertEqual(scored["match"]["ceiling"], 100)
+        self.assertEqual(scored["message"], "保留招呼语")
+        self.assertNotIn("match_input", scored)
+        self.assertNotIn("个人身份信息", str(scored))
+        self.assertNotIn(jd, str(scored))
+        self.assertIn("项目经历", str(scored))
+        cfg = self.client.get("/api/config").json()
+        cfg["filter"]["keywords"]["required"] = ["新能源"]
+        cfg["apply"]["min_score"] = 65
+        self.client.put("/api/config", json={"config":cfg}).raise_for_status()
+        self.assertLess(pending()["score"], scored["score"])
+        self.assertEqual(pending()["match"]["threshold"], 65)
+        self.assertEqual(self.client.put("/api/records/2/description",json={"description":jd}).status_code,409)
+        self.assertEqual(self.client.get("/api/records/2").json()["score"],45)
+        self.assertEqual(self.client.get("/api/records/2").json()["status"],"approved")
+        self.register("other-match@example.org")
+        self.assertEqual(self.client.get(url).status_code,404)
+        self.assertEqual(self.client.put(url,json={"description":jd}).status_code,409)
+
     def test_record_recheck_uses_saved_city_and_preserves_privacy(self):
         space = self.register("city@example.org")
         token = api._current.set(space)
@@ -154,6 +197,41 @@ class Accounts(unittest.TestCase):
             self.assertNotIn("private diagnostic", self.client.get("/api/"+path).text)
         self.assertEqual(self.client.put("/api/config", json={"config":{}}).status_code,400)
         self.assertIn("salary_range", self.client.get("/api/config").json()["filter"])
+
+    def test_approved_liepin_jobs_wait_for_login_before_delivery(self):
+        import threading
+        from unittest.mock import Mock
+
+        space = self.seed()
+        browser = Mock()
+        waiting = threading.Event()
+        applier = Mock()
+        applier.liepin_logged_in.return_value = False
+        applier.prepare_liepin_job.return_value = False
+
+        async def observe(message):
+            if '"login_required"' in message:
+                waiting.set()
+
+        with patch.object(api, "Browser", return_value=browser), \
+             patch.object(api, "JobApplier", return_value=applier), \
+             patch.object(api, "validate_record_against_runtime_filters", return_value=(True, "")), \
+             patch.object(space.manager, "broadcast", side_effect=observe):
+            response = self.client.post("/api/review/decision", json={"record_ids": [3]})
+            response.raise_for_status()
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.assertTrue(self.client.get("/api/stats").json()["waiting_for_login"])
+                self.assertEqual(self.client.get("/api/stats").json()["task_message"], "请在浏览器中登录 LP")
+                self.assertEqual(space.state["phase_after_login"], "applying_approved")
+                browser.open_liepin_login.assert_called_once()
+                browser.open_url.assert_not_called()
+                applier.apply_job.assert_not_called()
+                self.assertTrue(self.client.post("/api/task/confirm-login").json()["success"])
+                self.assertEqual(space.state["task_phase"], "applying_approved")
+            finally:
+                self.client.post("/api/task/stop").raise_for_status()
+            self.assertFalse(space.state["waiting_for_login"])
 
     def test_cancelled_browser_start_releases_late_driver(self):
         import asyncio
@@ -189,3 +267,128 @@ class Accounts(unittest.TestCase):
 
         with patch.object(api, "Browser", return_value=browser):
             asyncio.run(cancel_start())
+
+    def test_liepin_blank_search_stops_without_advancing_or_submitting(self):
+        import threading
+        from unittest.mock import Mock
+        from urllib.parse import parse_qs, urlsplit
+        from src.liepin import LiepinSearchUnavailable
+
+        space = self.register("search@example.org")
+        browser = Mock()
+        applier = Mock(search_config={})
+        applier.liepin_logged_in.return_value = True
+        applier.search_jobs.side_effect = LiepinSearchUnavailable()
+        done = threading.Event()
+
+        async def observe(message):
+            if space.state["task_phase"] == "interrupted":
+                done.set()
+
+        with (
+            patch.object(api, "Browser", return_value=browser),
+            patch.object(api, "JobApplier", return_value=applier),
+            patch.object(space.manager, "broadcast", side_effect=observe),
+        ):
+            self.client.post("/api/task/start", json={
+                "keywords": "AI产品、产品经理", "city": "北京", "platform": "liepin",
+                "dry_run": True, "max_pages": 5,
+            }).raise_for_status()
+            self.assertTrue(done.wait(3))
+            stats = self.client.get("/api/stats").json()
+            self.assertTrue(stats["interrupted_task_resumable"])
+            self.assertFalse(stats["task_running"])
+            url = urlsplit(stats["manual_search_url"])
+            self.assertEqual(url.hostname, "www.liepin.com")
+            self.assertEqual(parse_qs(url.query), {"key": ["AI产品"], "city": ["010"], "dq": ["010"], "currentPage": ["0"]})
+            applier.search_jobs.assert_called_once_with(1)
+            browser.open_liepin_login.assert_not_called()
+            browser.save_cookies.assert_not_called()
+            applier.apply_job.assert_not_called()
+            browser.close.assert_called_once()
+            self.assertNotIn("暂无职位", self.client.get("/api/task/status").text)
+
+    def test_liepin_interrupted_delivery_keeps_approval_without_opening_login(self):
+        import threading
+        from unittest.mock import Mock
+
+        space = self.seed()
+        applier = Mock()
+        applier.prepare_liepin_job.side_effect = api.LiepinDeliveryPaused(api.LiepinDeliveryPaused.PAGE)
+        done = threading.Event()
+
+        async def observe(message):
+            if space.state["task_phase"] == "interrupted":
+                done.set()
+
+        with (
+            patch.object(api, "Browser") as browser,
+            patch.object(api, "JobApplier", return_value=applier),
+            patch.object(api, "validate_record_against_runtime_filters", return_value=(True, "")),
+            patch.object(space.manager, "broadcast", side_effect=observe),
+        ):
+            self.client.post("/api/review/decision", json={"record_ids": [3]}).raise_for_status()
+            self.assertTrue(done.wait(3))
+            self.assertTrue(browser.call_args.args[0]["browser"]["headless"])
+            browser.assert_called_once()
+            browser.return_value.open_liepin_login.assert_not_called()
+            applier.apply_job.assert_not_called()
+            self.assertEqual(self.client.get("/api/records/3").json()["status"], "approved")
+            stats = self.client.get("/api/stats").json()
+            self.assertTrue(stats["interrupted_task_resumable"])
+            self.assertEqual(stats["task_message"], api.LiepinDeliveryPaused.PAGE)
+
+    def test_liepin_manual_confirmation_requires_a_fresh_background_check(self):
+        import threading
+        from unittest.mock import Mock
+
+        space = self.seed()
+        applier = Mock()
+        applier.prepare_liepin_job.return_value = False
+        waiting, done = threading.Event(), threading.Event()
+
+        async def observe(message):
+            if '"login_required"' in message:
+                waiting.set()
+            if space.state["task_phase"] == "interrupted":
+                done.set()
+
+        with (
+            patch.object(api, "Browser") as browser,
+            patch.object(api, "JobApplier", return_value=applier),
+            patch.object(api, "validate_record_against_runtime_filters", return_value=(True, "")),
+            patch.object(space.manager, "broadcast", side_effect=observe),
+        ):
+            self.client.post("/api/review/decision", json={"record_ids": [3]}).raise_for_status()
+            self.assertTrue(waiting.wait(3))
+            self.client.post("/api/task/confirm-login").raise_for_status()
+            self.assertTrue(done.wait(4))
+            modes = [call.args[0]["browser"] for call in browser.call_args_list]
+            self.assertEqual([cfg["headless"] for cfg in modes], [True, False, True])
+            self.assertEqual(len({cfg["user_data_dir"] for cfg in modes}), 1)
+            browser.return_value.open_liepin_login.assert_called_once()
+            self.assertEqual(applier.prepare_liepin_job.call_count, 2)
+            applier.apply_job.assert_not_called()
+            self.assertEqual(self.client.get("/api/records/3").json()["status"], "approved")
+
+    def test_liepin_chat_timeout_is_actionable_and_retry_is_scoped_to_that_record(self):
+        space = self.seed()
+        with closing(sqlite3.connect(space.records)) as db, db:
+            db.execute("UPDATE apply_records SET status='failed',error_message=? WHERE id=3",
+                       (api.CHAT_NOT_READY,))
+            db.execute("UPDATE apply_records SET status='failed',error_message=? WHERE id=1",
+                       ("raw diagnostic",))
+        detail = self.client.get("/api/records/3").json()
+        self.assertNotIn("error_message", detail)
+        self.assertIn("程序未发送简历", detail["failure_hint"])
+        self.assertIn("LP", detail["failure_hint"])
+        self.assertNotIn("猎聘", detail["failure_hint"])
+        self.assertNotIn("failure_hint", self.client.get("/api/records/1").json())
+        self.assertNotIn("raw diagnostic", api.delivery_failure_message(
+            "liepin", "示例公司", "测试职位", "raw diagnostic"))
+        with patch.object(api, "queue_task"):
+            self.client.post("/api/records/retry", json={"record_ids":[3]}).raise_for_status()
+        with closing(sqlite3.connect(space.records)) as db:
+            self.assertEqual(db.execute("SELECT status,error_message FROM apply_records WHERE id=3").fetchone(),
+                             ("approved", api.CHAT_NOT_READY))
+        self.assertNotIn("failure_hint", self.client.get("/api/records/3").json())

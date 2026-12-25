@@ -38,7 +38,7 @@ function NewJob({ draft, change, cancel, submit, focus }: {
       <textarea className="input" id="cfg-keywords" aria-label="搜索关键词" value={draft.keywords} rows={3}
         placeholder="如 前端工程师，Web 开发" aria-invalid={attempted && !!name && !normalized.keywords}
         onChange={event => change({ ...draft, keywords: event.target.value })} />
-      <p className="cfg-hint mt-1.5">留空时用职位名称搜索。多个词用逗号或换行分隔。</p>
+      <p className="cfg-hint mt-1.5">留空时用职位名称搜索。多个词用顿号、逗号或换行分隔。</p>
       {attempted && !canAdd && <p className="cfg-error" role="alert">
         {!name ? '请填写职位名称或搜索关键词' : !normalized.city_name ? '请填写城市' : '请补全搜索关键词或留空'}
       </p>}

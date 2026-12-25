@@ -207,7 +207,7 @@ class Database:
             conn.close()
 
         summary = {
-            "attempts": 0, "success": 0, "failed": 0, "skipped": 0,
+            "attempts": 0, "success": 0, "failed": 0, "skipped": 0, "unconfirmed": 0,
             "manual_review_count": 0, "duplicates_prevented": 0,
             "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
         }
@@ -218,7 +218,7 @@ class Database:
                 continue
             summary["attempts"] += 1
             status = metric.get("status")
-            if status in {"success", "failed", "skipped"}:
+            if status in {"success", "failed", "skipped", "unconfirmed"}:
                 summary[status] += 1
             summary["manual_review_count"] += int(bool(metric.get("manual_review")))
             summary["duplicates_prevented"] += int(bool(metric.get("duplicate_prevented")))
@@ -378,16 +378,12 @@ class Database:
                 """
                 SELECT job_url, company, job_title, status, error_message
                 FROM apply_records
-                WHERE status IN ('success', 'failed')
+                WHERE status IN ('success', 'failed', 'unconfirmed')
                 """
             )
             for row in cursor.fetchall():
-                if row["status"] == "success":
-                    return_match = False
-                else:
-                    return_match = self._is_contacted_error_message(row["error_message"])
-                    if not return_match:
-                        continue
+                if row["status"] == "failed" and not self._is_contacted_error_message(row["error_message"]):
+                    continue
 
                 existing_url = str(row["job_url"] or "").strip()
                 existing_job_id = self._extract_job_id_from_url(existing_url)

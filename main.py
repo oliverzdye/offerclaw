@@ -12,6 +12,7 @@ from src.database import Database
 from src.browser import Browser
 from src.job_filter import JobFilter
 from src.job_applier import JobApplier
+from src.liepin import LiepinDeliveryPaused, delivery_config, public_search_config
 
 
 def load_config(config_path: str = "config/config.yaml") -> dict:
@@ -44,15 +45,18 @@ def setup_logging(config: dict):
 
 def run_once(config: dict, debug: bool = False):
     logger.info("=" * 50)
-    logger.info("启动 Dayfold 任务")
+    logger.info("启动 AutoFinder 任务")
     logger.info(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info("=" * 50)
     db = Database()
-    browser = Browser(config)
+    liepin = str(config.get("search", {}).get("platform") or "").strip().lower() in {"liepin", "lp"}
+    browser = Browser(public_search_config(config) if liepin else config)
     job_filter = JobFilter(config)
     applier = JobApplier(config, browser, db)
     try:
-        if not applier.login():
+        if liepin:
+            browser.init_driver()
+        elif not applier.login():
             logger.error("登录失败，请检查网络或手动登录")
             input("按Enter键退出...")
             return
@@ -89,10 +93,11 @@ def run_once(config: dict, debug: bool = False):
         apply_config = config.get("apply", {})
         review_limit = min(int(apply_config.get("review_limit", remaining)), remaining)
         jobs_for_review = filtered_jobs[:review_limit]
-        logger.info(f"候选队列预处理: 仅抓取前 {len(jobs_for_review)} 个职位详情")
-        for job in jobs_for_review:
-            job['description'] = applier.get_job_detail(job.get('job_id', ''))
-            browser.random_delay(2, 5)
+        if not liepin:
+            logger.info(f"候选队列预处理: 仅抓取前 {len(jobs_for_review)} 个职位详情")
+            for job in jobs_for_review:
+                job['description'] = applier.get_job_detail(job.get('job_id', ''))
+                browser.random_delay(2, 5)
 
         queue = applier.prepare_apply_queue(jobs_for_review, review_limit)
         if not queue:
@@ -117,13 +122,32 @@ def run_once(config: dict, debug: bool = False):
             json.dump(queue_preview, f, ensure_ascii=False, indent=2)
         logger.info(f"已生成投递队列: {queue_file}（共 {len(queue_preview)} 条）")
 
+        if liepin and queue and not applier.dry_run:
+            browser.close()
+            browser = Browser(delivery_config(config))
+            browser.init_driver()
+            applier = JobApplier(config, browser, db)
+            if not applier.prepare_liepin_job(queue[0]["url"]):
+                browser.close()
+                browser = Browser(delivery_config(config, visible=True))
+                if not JobApplier(config, browser, db).login():
+                    logger.error("请在猎聘完成登录后重试")
+                    return
+                browser.close()
+                browser = Browser(delivery_config(config))
+                browser.init_driver()
+                applier = JobApplier(config, browser, db)
+                if not applier.prepare_liepin_job(queue[0]["url"]):
+                    raise LiepinDeliveryPaused(LiepinDeliveryPaused.LOGIN)
         results = applier.run_batch(queue)
         logger.info("=" * 50)
         logger.info(
             f"投递完成: 成功 {results['success']}, 失败 {results['failed']}, "
-            f"跳过 {results['skipped']}, 模拟 {results.get('dry_run', 0)}"
+            f"待核实 {results.get('unconfirmed', 0)}, 跳过 {results['skipped']}, 模拟 {results.get('dry_run', 0)}"
         )
         logger.info("=" * 50)
+    except LiepinDeliveryPaused as exc:
+        logger.warning(str(exc))
     except KeyboardInterrupt:
         logger.warning("用户中断运行")
     except Exception as e:
@@ -162,7 +186,7 @@ def run_scheduled(config: dict):
 
 def main():
     load_dotenv()
-    parser = argparse.ArgumentParser(description='Dayfold 日常工作台')
+    parser = argparse.ArgumentParser(description='AutoFinder 日常工作台')
     parser.add_argument('--mode', choices=['once', 'scheduled'], default='once',
                         help='运行模式: once(单次) 或 scheduled(定时)')
     parser.add_argument('--config', default='config/config.yaml', help='配置文件路径')

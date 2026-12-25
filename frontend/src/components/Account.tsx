@@ -1,10 +1,10 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Loader2, LogOut } from 'lucide-react'
-import { Brand, flightArt } from './Brand'
+import { Brand } from './Brand'
 import './account.css'
 
 const base = import.meta.env.BASE_URL + 'api/auth/'
-const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('dayfold-account') : null
+const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('autofinder-account') : null
 if (channel) channel.onmessage = () => window.location.reload()
 window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload() })
 
@@ -27,7 +27,6 @@ export function Logout({ email }: { email: string }) {
   }
   const label = status === 'error' ? '退出失败，请重试' : '退出登录'
   return <form className="account-id" onSubmit={logout} method="post" action={import.meta.env.BASE_URL + 'account/logout'}>
-    <b aria-hidden>{email[0]?.toUpperCase() || 'D'}</b>
     <span title={email}>{email || '我的账号'}</span>
     <button className="icon-button" disabled={status === 'busy'} title={label} aria-label={label}>
       {status === 'busy' ? <Loader2 size={18} className="animate-spin"/> : <LogOut size={18}/>}
@@ -107,10 +106,9 @@ export function Account({ children }: { children: (email: string) => ReactNode }
     {error ? <button className="btn btn-secondary" onClick={() => window.location.reload()}>{error}</button> : <Loader2 aria-label="正在检查登录状态" className="animate-spin text-[var(--accent-primary)]"/>}
   </main>
   return <main className="welcome">
-    <div className="welcome-art"><img alt="" src={flightArt}/></div>
     <section>
+      <Brand/>
       <form onSubmit={submit} noValidate onInput={clearError}>
-        <Brand/>
         <h1>{register ? '创建账号' : '登录工作台'}</h1>
         <p>{register ? '设置邮箱和密码即可使用，无需验证邮箱。' : '查看任务进度，处理待确认事项。'}</p>
         <label htmlFor="email" className="label">邮箱</label>
@@ -136,8 +134,8 @@ export function Account({ children }: { children: (email: string) => ReactNode }
         <div className="switch-login">{register ? '已有账号？' : '还没有账号？'}
           <button type="button" disabled={busy} onClick={() => { setRegister(!register); setVisible(false); clearError() }}>{register ? '返回登录' : '注册账号'}</button>
         </div>
-        <small><ShieldCheck size={15}/>每个账号独立保存设置和历史记录</small>
       </form>
+      <small><ShieldCheck size={15}/>每个账号独立保存设置和历史记录</small>
     </section>
   </main>
 }

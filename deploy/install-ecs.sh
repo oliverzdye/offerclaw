@@ -39,7 +39,7 @@ for service in accounts friend1 friend2; do
 
     cat > "/etc/systemd/system/autojobfind-$service.service" <<UNIT
 [Unit]
-Description=Dayfold $service
+Description=AutoFinder $service
 After=network.target
 [Service]
 User=$identity

@@ -111,7 +111,8 @@ export default function ReviewQueuePanel() {
       {loading || failed || !rows.length ? (
         <RecordState review loading={loading} failed={failed} refresh={refresh} reset={filtered ? reset : undefined} />
       ) : (
-        <RecordTable rows={rows} count={results.length} scope="pending" selected={selected} onSelect={select}
+        <RecordTable onUpdate={row => setRecords(prev => prev.map(item => item.id === row.id ? row : item)
+          .sort((a,b) => (b.score || 0) - (a.score || 0)))} rows={rows} count={results.length} scope="pending" selected={selected} onSelect={select}
           actions={actions} allRows={results} disabled={false}
           onSelectAll={pageCount > 1 ? () => select(results.map(row => row.id)) : undefined}
           pages={<Pagination page={current} pages={pageCount} disabled={actions.locked}

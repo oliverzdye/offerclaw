@@ -53,15 +53,15 @@ function actionError(status: number, detail?: string) {
   return '无法确认处理结果，请先刷新列表，避免重复操作。'
 }
 
-type Decision = 'approved' | 'rejected' | 'retry'
+type Decision = 'approved' | 'rejected' | 'retry' | 'confirmed'
 
 export function useRecordActions(onSaved: (ids: number[]) => void, platform?: string) {
   const { dialog, confirmDelivery, checking } = useDeliveryConfirm()
-  const ignore = useConfirm()
+  const confirm = useConfirm()
   const { refreshStats } = useStats()
   const [notice, setNotice] = useState<Notice | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const locked = checking || submitting || !!dialog || !!ignore.dialog
+  const locked = checking || submitting || !!dialog || !!confirm.dialog
   const warn = (text: string) => setNotice({ text, error: true })
 
   async function submit(decision: Decision, ids: number[], dry_run?: boolean) {
@@ -69,11 +69,14 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     setSubmitting(true)
     setNotice(null)
     const retry = decision === 'retry'
+    const verified = decision === 'confirmed'
+    const url = verified ? 'api/records/' + ids[0] + '/confirm-delivery'
+      : retry ? 'api/records/retry' : 'api/review/decision'
     try {
-      const response = await fetch(import.meta.env.BASE_URL + (retry ? 'api/records/retry' : 'api/review/decision'), {
+      const response = await fetch(import.meta.env.BASE_URL + url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: verified ? undefined : JSON.stringify({
           record_ids: ids, dry_run,
           ...(retry ? { platform: platform || undefined } : { decision }),
         }),
@@ -83,7 +86,7 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
         warn(actionError(response.status, data?.detail))
         return
       }
-      setNotice(decision === 'rejected'
+      setNotice(verified ? { text:'已标记为投递成功，未重复发送简历。' } : decision === 'rejected'
         ? { text: '已忽略 ' + ids.length + ' 条记录。', link: 'history' }
         : { text: '已开始' + (dry_run ? '模拟投递' : '投递') + '，共 ' + ids.length + ' 条。', link: 'dashboard' })
       onSaved(ids)
@@ -103,7 +106,7 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
 
   function dismiss(ids: number[], summary: string) {
     if (locked || readOnly) return
-    ignore.ask({
+    confirm.ask({
       title: '确认忽略 ' + ids.length + ' 条记录？',
       detail: (summary ? summary + '。' : '') + '忽略后将从待确认列表移除，仍可在历史记录中查看。此操作无法撤销。',
       action: '确认忽略',
@@ -111,12 +114,22 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     })
   }
 
+  function verify(id: number, summary: string) {
+    if (locked || readOnly) return
+    confirm.ask({
+      title: '已在 LP 确认投递成功？',
+      detail: summary + '。请先核对 LP 投递记录或聊天中的简历卡片。确认后只更新本地记录，保留原投递时间，不会重新发送。',
+      action: '确认已投递',
+      accept: () => void submit('confirmed', [id]),
+    })
+  }
+
   return {
-    locked, send, dismiss, warn,
+    locked, send, dismiss, verify, warn,
     clearWarning: () => setNotice(prev => prev?.error ? null : prev),
     feedback: <>
       {dialog}
-      {ignore.dialog}
+      {confirm.dialog}
       {(checking || submitting) && (
         <div role="status" className="record-notice is-busy"><Loader2 size={17} className="animate-spin" />
           {checking ? '正在确认投递模式…' : '正在提交…'}

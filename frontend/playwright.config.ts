@@ -25,7 +25,7 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      env: { DAYFOLD_TEST_PORT: String(backendPort) },
+      env: { AUTOFINDER_TEST_PORT: String(backendPort) },
       command: `npm run dev -- --host 127.0.0.1 --port ${frontendPort} --strictPort`,
       url: `http://127.0.0.1:${frontendPort}/dashboard`,
       cwd: '.',

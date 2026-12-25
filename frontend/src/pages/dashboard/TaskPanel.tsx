@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
-  AlertCircle, ArrowRight, CheckCircle2, ChevronRight, ListFilter, FileCheck, SlidersHorizontal, Loader2, LogIn, Pause, Play, Plus, RotateCcw, ShieldCheck, Square, X,
+  AlertCircle, ArrowRight, ExternalLink, CheckCircle2, ChevronRight, ListFilter, FileCheck, SlidersHorizontal, Loader2, LogIn, Pause, Play, Plus, RotateCcw, ShieldCheck, Square, X,
 } from 'lucide-react'
 import Choice from '../../components/Choice'
-import { flightArt } from '../../components/Brand'
 import { useConfirm } from '../../components/Confirm'
 import { useStats } from '../../contexts/StatsContext'
 import { api, singleChannel, cloud as readOnly, type AppConfig } from '../config/model'
 import type { TaskConfig } from '../../types'
+import { platformOptions, platformText } from '../../platforms'
 
 const phases: Record<string, string> = {
   starting: '正在准备任务', authenticating: '正在检查登录状态', waiting_login: '请先完成登录',
@@ -61,6 +61,14 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
   const paused = stats.task_paused
   const running = stats.task_running || waiting || paused
   const interrupted = stats.interrupted_task_resumable && !running
+  const manualSearch = interrupted && stats.current_platform === 'liepin' && stats.manual_search_url
+  const taskMessage = platformText(stats.task_message || '')
+  const deliveryHint = interrupted && stats.current_platform === 'liepin' && [
+    'LP 职位页未能加载，请查看职位原文后再恢复任务。',
+    '未能确认 LP 登录状态，请重新登录后再恢复任务。',
+    '请先在 LP 完成安全验证，再恢复任务。',
+  ].find(hint => hint === taskMessage)
+  const directLinks = !running && !readOnly && !missing && platform === 'liepin' && selected?.liepin_links
   const locked = !!busy || !available
   const first = !selected && !running
   const pending = stats.pending_review_count
@@ -107,12 +115,17 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
   const noResults = stats.task_phase === 'completed' && stats.task_message?.includes('没有新增匹配')
   const mode = dry ? '模拟运行' : review ? '人工确认' : '直接提交'
   const title = waiting ? '请先完成登录' : paused ? '任务已暂停' : running ? phases[stats.task_phase] || '任务进行中'
-    : interrupted ? '上次任务已中断' : pending ? '有 ' + pending + ' 项待你确认' : approved ? '有 ' + approved + ' 项等待提交'
+    : manualSearch ? 'LP 职位页未能打开' : deliveryHint ? 'LP 投递已中断' : interrupted ? '上次任务已中断' : pending ? '有 ' + pending + ' 项待你确认' : approved ? '有 ' + approved + ' 项等待提交'
     : first ? '创建第一个搜索方案' : readOnly ? '管理搜索方案' : noResults ? '本轮没有新增结果' : phases[stats.task_phase] || '准备开始新任务'
-  const subtitle = waiting ? '在弹出的窗口中登录，完成后回到这里继续。' : paused ? '你可以继续当前任务，或停止后重新选择方案。'
+  const subtitle = waiting && stats.current_platform === 'liepin' ? '请在弹窗中登录 LP。若登录后窗口变空白，请点击「已登录，继续」重新检查。'
+    : waiting ? '在弹出的窗口中登录，完成后回到这里继续。' : paused ? '你可以继续当前任务，或停止后重新选择方案。'
     : running && stats.task_phase === 'searching' ? '正在按方案查找匹配结果，你可以在下方查看进度。'
+    : running && stats.current_platform === 'liepin' && stats.task_phase === 'starting' ? '正在准备任务，搜索公开职位无需登录。'
+    : running && stats.current_platform === 'liepin' && stats.task_phase === 'authenticating' ? '正在后台核对职位，只有需要登录时才会打开窗口。'
     : running && ['starting','authenticating'].includes(stats.task_phase) ? '请留意新打开的窗口，首次使用可能需要登录。'
     : running ? '本轮已成功 ' + stats.current_session_success_count + ' 项，最新进度会自动更新。'
+    : manualSearch ? '已停止翻页。你可以直接在 LP 查看这一页，或稍后恢复任务。'
+    : deliveryHint ? deliveryHint
     : interrupted ? '恢复后将沿用上次的方案和处理方式。'
     : pending ? '查看搜索结果，挑选想要继续处理的事项。' : approved ? '从已确认的记录中选择要继续的事项。'
     : first ? '填写名称和城市，保存常用的搜索条件。'
@@ -122,14 +135,13 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
   const next = !running && (interrupted || pending > 0 || approved > 0)
   const notReady = !running && (!config || failed || available === null)
   const showStart = !running && !readOnly && !next
-  const startButton = <button className="btn btn-primary" disabled={locked || !selected || failed || missing} onClick={start}>
+  const startButton = <button className={next ? 'btn btn-secondary' : 'btn btn-primary'} disabled={locked || !selected || failed || missing} onClick={start}>
     {busy === 'start' ? <Loader2 size={16} className="animate-spin"/> : <Play size={15} fill="currentColor"/>}开始新任务
   </button>
 
   return <>
     <section className={'launch' + (next && !first ? ' with-next' : '')}>
       <div className="launch-top">
-        <div className="launch-art"><img alt="" src={flightArt}/></div>
         <div className="launch-body">
           {notReady ? failed ? <div role="alert"><h2>暂时无法读取方案</h2><button className="btn btn-secondary mt-4" onClick={reload}>重新加载</button></div>
             : <div role="status" className="flex items-center gap-2"><Loader2 size={18} className="animate-spin"/>正在准备工作台…</div>
@@ -149,7 +161,8 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
                   </button>
                   <button className="btn btn-secondary stop-task" disabled={locked} onClick={() => ask({title:'停止当前任务？',detail:'停止后将保留已有记录。已经提交的内容无法撤回。',action:'停止任务',accept:()=>void execute('stop')})}><Square size={14}/>停止任务</button>
                 </> : next ? <>
-                  {interrupted && !readOnly && <button className="btn btn-primary" disabled={locked} onClick={() => ask({title:'恢复上次中断的任务？', detail:'会沿用上次的岗位和投递方式，真实投递可能发送消息或简历。',action:'确认恢复',accept:()=>void execute('restart-last')})}><RotateCcw size={16}/>恢复中断任务</button>}
+                  {manualSearch && <a className="btn btn-primary" href={manualSearch} target="_blank" rel="noopener noreferrer">在 LP 查看本页<ExternalLink size={16}/></a>}
+                  {interrupted && !readOnly && <button className={manualSearch ? 'btn btn-secondary' : 'btn btn-primary'} disabled={locked} onClick={() => ask({title:'恢复上次中断的任务？', detail:'会沿用上次的岗位和投递方式，真实投递可能发送消息或简历。',action:'确认恢复',accept:()=>void execute('restart-last')})}><RotateCcw size={16}/>恢复中断任务</button>}
                   {pending > 0 && <Link className={'btn ' + (interrupted ? 'btn-secondary' : 'btn-primary')} to="/review">查看待确认<ArrowRight size={16}/></Link>}
                   {approved > 0 && <Link className={'btn ' + (interrupted || pending ? 'btn-secondary' : 'btn-primary')} to="/history?status=approved">选择待提交项<ArrowRight size={16}/></Link>}
                 </> : first ? <>
@@ -165,14 +178,19 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
         <Choice label="本轮搜索方案" options={presets.map(item => ({value:item.id, label:item.name + ' · ' + item.city_name}))}
           value={missing ? '' : selected.id} disabled={!!busy} onChange={id => {setSearch({preset:id}, {replace:true});setNote(undefined)}}/>
         {!singleChannel && <div className="channel-picker">
-          <Choice label="选择渠道" value={platform} disabled={!!busy} triggerLabel={platform === 'boss' ? '渠道 B' : '渠道 L'}
-            options={[{value:'liepin',label:'猎聘'},{value:'boss',label:'BOSS直聘'}]}
+          <Choice label="选择渠道" value={platform} disabled={!!busy} options={platformOptions}
             onChange={value => {setChannel(value === 'boss' ? 'boss' : 'liepin');setNote(undefined)}}/>
         </div>}
         {platform === 'boss' && !readOnly && <button className="btn btn-ghost btn-sm" disabled={locked} onClick={() => void execute('check')}><ShieldCheck size={15}/>{busy === 'check' ? '正在检查' : '检查登录'}</button>}
         {next && <Link className="launch-mode" to="/config?tab=apply">{mode}</Link>}
         {!readOnly && startButton}
         {readOnly && <Link className="btn btn-secondary" to="/config">管理方案</Link>}
+      </div>}
+      {directLinks && directLinks.length > 0 && <div className="launch-direct">
+        <span>在 LP 查看</span>
+        {directLinks.map((url, index) => <a key={url} href={url} target="_blank" rel="noopener noreferrer">
+          {selected?.keywords.split('\n')[index]}<ExternalLink size={14}/>
+        </a>)}
       </div>}
     </section>
     {missing && !running && <p role="alert" className="desk-alert">原方案已更改，请重新选择本轮方案。<Link to="/dashboard">使用默认方案</Link></p>}

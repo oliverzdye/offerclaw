@@ -13,6 +13,7 @@ const defaultStats: Stats = {
   today_applied: 0,
   success_count: 0,
   failed_count: 0,
+  unconfirmed_count: 0,
   task_running: false,
   task_paused: false,
   task_phase: 'idle',

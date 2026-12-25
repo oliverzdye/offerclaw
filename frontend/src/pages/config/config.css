@@ -4,7 +4,7 @@
 }
 .cfg-heading {margin-bottom:22px}
 .cfg-heading p {margin-top:6px;color:var(--text-secondary)}
-.cfg .cfg-main {padding:0;background:#fff}
+.cfg .cfg-main {padding:0;background:var(--bg-surface)}
 .cfg input,.cfg textarea {scroll-margin-block:84px}
 .cfg textarea.input {display:block;resize:vertical}
 .cfg input[type=number] {appearance:textfield;-moz-appearance:textfield}
@@ -39,7 +39,7 @@
 .cfg-job-tools {gap:6px;margin-bottom:7px}
 .cfg-job-status {display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
 .cfg-job-status.cfg-sticky:not(:empty) {
-  position:sticky;bottom:var(--mobile-nav-height);z-index:2;margin-bottom:-8px;padding:8px 0;background:white;
+  position:sticky;bottom:var(--mobile-nav-height);z-index:2;margin-bottom:-8px;padding:8px 0;background:var(--bg-surface);
 }
 .cfg-job-status:empty {display:none}
 .cfg-job-status .cfg-error,.cfg-actions .cfg-error {margin:0}
@@ -55,7 +55,7 @@
 }
 .cfg-risk svg {margin-top:2px}
 .cfg-rule {border-top:1px solid var(--border-default)}
-.cfg-file {display:flex;align-items:center;gap:12px;background:var(--bg-surface);padding:14px;border-radius:12px}
+.cfg-file {display:flex;align-items:center;gap:12px;background:var(--bg-base);padding:14px;border-radius:12px}
 .cfg-disclosure {
   width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:550;
   border-top:1px solid var(--border-default);padding-top:18px
@@ -65,7 +65,7 @@
 .cfg-actions {
   display:flex;align-items:center;justify-content:flex-end;gap:16px;
   position:sticky;bottom:var(--mobile-nav-height);z-index:3;padding:16px var(--cfg-pad);
-  background:#fff;border-top:1px solid var(--border-default);border-radius:0 0 16px 16px
+  background:var(--bg-surface);border-top:1px solid var(--border-default);border-radius:0 0 16px 16px
 }
 @container (max-width: 760px) {
   .cfg .cfg-main {--cfg-pad:20px}

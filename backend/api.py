@@ -44,6 +44,10 @@ load_dotenv(BASE_DIR / ".env")
 load_dotenv(BASE_DIR / "workspace" / ".env")
 
 try:
+    from src.liepin import (
+        ACTION_UNCONFIRMED, CHAT_NOT_READY, DELIVERY_HINTS, RESUME_UNCONFIRMED, LiepinDeliveryPaused, delivery_config,
+        liepin_search_url, public_search_config,
+    )
     from src.browser import Browser
     from src.database import Database
     from src.job_filter import JobFilter
@@ -51,6 +55,7 @@ try:
 
     REAL_APPLY_AVAILABLE = True
 except ImportError as e:
+    DELIVERY_HINTS = {}
     REAL_APPLY_AVAILABLE = False
     print(f"Warning: Could not import apply modules: {e}")
 
@@ -97,6 +102,7 @@ INITIAL_STATE = {
     "last_task_success_count": 0,
     "last_task_config": None,
     "interrupted_task_resumable": False,
+    "manual_search_url": None,
 }
 
 RETRYABLE_RECORD_STATUSES = ("failed",)
@@ -141,6 +147,7 @@ class Workspace:
         self.state = deepcopy(INITIAL_STATE)
         self.manager = ConnectionManager()
         self.ready = False
+        self.scoring_lock = asyncio.Lock()
 
 
 # asyncio tasks and to_thread inherit this binding, including after the request ends.
@@ -196,6 +203,14 @@ def init_db():
         cursor.execute("ALTER TABLE apply_records ADD COLUMN target_city TEXT")
     if "source" not in existing_cols:
         cursor.execute("ALTER TABLE apply_records ADD COLUMN source TEXT")
+    for column in ("match_input", "match_result"):
+        if column not in existing_cols:
+            cursor.execute(f"ALTER TABLE apply_records ADD COLUMN {column} TEXT")
+    # Retire legacy ambiguous results before retry selection becomes available.
+    if REAL_APPLY_AVAILABLE:
+        cursor.execute("""UPDATE apply_records SET status='unconfirmed'
+                          WHERE status='failed' AND error_message IN (?, ?)""",
+                       (RESUME_UNCONFIRMED, ACTION_UNCONFIRMED))
     # A completed delivery must never be reclassified as an approval on restart.
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS task_sessions (
@@ -431,7 +446,8 @@ def get_stats_from_db():
     )
     today_applied = cursor.fetchone()[0]
 
-    total_applied = success_count + failed_count
+    unconfirmed_count = cursor.execute("SELECT COUNT(*) FROM apply_records WHERE status='unconfirmed'").fetchone()[0]
+    total_applied = success_count + failed_count + unconfirmed_count
 
     conn.close()
 
@@ -440,6 +456,7 @@ def get_stats_from_db():
         "today_applied": today_applied,
         "success_count": success_count,
         "failed_count": failed_count,
+        "unconfirmed_count": unconfirmed_count,
     }
 
 
@@ -506,6 +523,7 @@ def build_runtime_stats():
             "task_paused": workspace().state["task_paused"],
             "task_phase": workspace().state.get("task_phase", "idle"),
             "task_message": workspace().state.get("task_message", "准备就绪"),
+            "manual_search_url": workspace().state.get("manual_search_url"),
             "waiting_for_login": workspace().state["waiting_for_login"],
             "current_platform": workspace().state.get("current_platform", "liepin"),
             "pending_review_count": get_pending_review_count(),
@@ -528,7 +546,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Dayfold", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="AutoFinder", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # Existing ECS deployments use a separate OS user and a verified upstream per account.
 external_slot = os.getenv("OFFERCLAW_ECS_SLOT") == "1"
 if not external_slot:
@@ -654,17 +672,17 @@ def _run_boss_check_sync(payload: BossCheckPayload) -> dict:
         applier.browser = browser
         result = applier.inspect_boss_page()
         if result["blocked"]:
-            result["message"] = "暂时无法访问 BOSS 直聘，请在浏览器中确认账号状态后再试"
+            result["message"] = "暂时无法访问 BS，请在浏览器中确认账号状态后再试"
         elif result["security_required"]:
-            result["message"] = "检测到 BOSS 安全验证，请在 Chrome 中手动完成后再启动任务"
+            result["message"] = "检测到 BS 安全验证，请在 Chrome 中手动完成后再启动任务"
         elif not result["logged_in"]:
-            result["message"] = "尚未检测到 BOSS 登录态，请启动 BOSS 任务并在 Chrome 中手动登录"
+            result["message"] = "请启动 BS 任务并在 Chrome 中登录"
         elif payload.job_url and not result["chat_button_found"]:
             result["message"] = "登录态正常，但当前详情页未找到沟通按钮"
         elif payload.job_url:
             result["message"] = "登录态正常，已找到沟通按钮；本次仅检测，未发送消息"
         else:
-            result["message"] = "BOSS Chrome 登录态正常；本次仅检测，未发送消息"
+            result["message"] = "BS 登录状态正常，本次检查未发送消息"
         ready = bool(
             result["logged_in"]
             and not result["security_required"]
@@ -695,8 +713,8 @@ def save_apply_records(
         cursor.execute(
             """
             INSERT INTO apply_records
-            (job_title, company, salary, location, score, status, message, job_url, applied_at, error_message, session_id, source, target_city)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (job_title, company, salary, location, score, status, message, job_url, applied_at, error_message, session_id, source, target_city, match_input, match_result)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rec.get("job_title") or "未知职位",
@@ -712,6 +730,8 @@ def save_apply_records(
                 session_id,
                 source,
                 target_city,
+                json.dumps(rec["match_input"], ensure_ascii=False) if rec.get("match_input") else None,
+                json.dumps(rec["match_result"], ensure_ascii=False) if rec.get("match_result") else None,
             ),
         )
         saved += 1
@@ -727,7 +747,7 @@ def normalize_record_url(url: str) -> str:
 
 def is_contacted_record_status(status: str, error_message: str = "") -> bool:
     normalized_status = (status or "").strip().lower()
-    if normalized_status == "success":
+    if normalized_status in {"success", "unconfirmed"}:
         return True
     if normalized_status in {"failed", "skipped"}:
         return Database._is_contacted_error_message(error_message)
@@ -749,7 +769,7 @@ def is_duplicate_or_contacted_record(
         """
         SELECT id, job_url, company, job_title, status, error_message
         FROM apply_records
-        WHERE status IN ('success', 'failed', 'skipped', 'pending', 'approved')
+        WHERE status IN ('success', 'unconfirmed', 'failed', 'skipped', 'pending', 'approved')
         """
     )
     for row in cursor.fetchall():
@@ -840,7 +860,7 @@ def parse_keywords(raw_keywords: str) -> List[str]:
     text = (raw_keywords or "").strip()
     if not text:
         return []
-    parts = re.split(r"[\n,，;；]+", text)
+    parts = re.split(r"[\n,，、;；]+", text)
     seen = set()
     keywords: List[str] = []
     for part in parts:
@@ -927,7 +947,7 @@ async def get_overview():
     # read transaction so all three sections agree even across midnight.
     today = now_shanghai().date()
     first_day = today - timedelta(days=6)
-    daily_statuses = ("success", "failed", "dry_run")
+    daily_statuses = ("success", "failed", "dry_run", "unconfirmed")
     days = {
         (first_day + timedelta(days=offset)).isoformat(): dict.fromkeys(daily_statuses, 0)
         for offset in range(7)
@@ -940,7 +960,7 @@ async def get_overview():
                 totals[status] = count
         for date, status, count in db.execute(
             """SELECT date(applied_at), status, COUNT(*) FROM apply_records
-               WHERE applied_at >= ? AND applied_at < ? AND status IN (?, ?, ?)
+               WHERE applied_at >= ? AND applied_at < ? AND status IN (?, ?, ?, ?)
                GROUP BY date(applied_at), status""",
             (first_day.isoformat(), (today + timedelta(days=1)).isoformat(), *daily_statuses),
         ):
@@ -983,6 +1003,12 @@ def preferences(config: dict) -> dict:
 async def get_config():
     config = preferences(ensure_apply_defaults(load_config()))
     config["apply"]["resume_file"] = Path(config["apply"]["resume_file"] or "").name
+    if REAL_APPLY_AVAILABLE and not external_slot:
+        for preset in config["search"]["job_presets"]:
+            preset["liepin_links"] = [
+                liepin_search_url(keyword, preset["city_name"])
+                for keyword in parse_keywords(preset["keywords"])
+            ]
     return config
 
 
@@ -1032,6 +1058,9 @@ async def update_config(data: ConfigUpdate):
         raise HTTPException(400, "配置不完整，请刷新后重试")
     cfg = preferences(cfg)
     current = load_config()
+    original_filter = current["filter"].copy()
+    original_resume = current["apply"].get("resume_file")
+    original_min = current["apply"].get("min_score")
     resume = cfg["apply"].get("resume_file")
     if resume:
         if not isinstance(resume, str) or Path(resume).name != resume:
@@ -1050,6 +1079,9 @@ async def update_config(data: ConfigUpdate):
         if state["current_applier"] is not None:
             state["current_applier"].dry_run = True
         await broadcast_log("投递", "已切换到模拟模式，后续岗位不会实际投递")
+    if (current["filter"] != original_filter or current["apply"].get("resume_file") != original_resume
+            or current["apply"].get("min_score") != original_min):
+        await refresh_scores()
     return {"success": True, "message": "配置已更新"}
 
 
@@ -1083,6 +1115,7 @@ async def upload_resume(file: UploadFile = File(...)):
     config = ensure_apply_defaults(load_config())
     config["apply"]["resume_file"] = str(saved_path.relative_to(BASE_DIR))
     save_config(config)
+    await refresh_scores()
 
     return {
         "success": True,
@@ -1096,7 +1129,7 @@ async def upload_resume(file: UploadFile = File(...)):
 @app.post("/api/boss/check")
 async def check_boss_session(payload: BossCheckPayload):
     if payload.job_url and not re.fullmatch(r"https://www\.zhipin\.com/job_detail/[a-zA-Z0-9_-]+\.html(?:\?[^\s]*)?", payload.job_url):
-        raise HTTPException(400, "请使用 BOSS 直聘岗位详情链接")
+        raise HTTPException(400, "请使用 BS 岗位详情链接")
     require_idle()
     workspace().state["checking_browser"] = True
     try:
@@ -1111,13 +1144,73 @@ async def check_boss_session(payload: BossCheckPayload):
 
 def public_record(row):
     record = dict(row)
+    record.pop("match_input", None)
+    result = record.pop("match_result", None)
+    if result:
+        record["match"] = json.loads(result)
     record.pop("target_city", None)
-    record.pop("error_message", None)
+    reason = record.pop("error_message", None)
+    if record.get("status") in {"failed", "unconfirmed"} and record_platform(record) == "liepin":
+        hint = DELIVERY_HINTS.get(reason)
+        if hint:
+            record["failure_hint"] = hint
     record.pop("source", None)
     record.pop("session_id", None)
     if not record_platform(record):
         record["job_url"] = None
     return record
+
+
+def rescore_pending(config, record_id=None, description=None, *, include_legacy=False):
+    """Score only pending items. Keep original queries when the active preset changes."""
+    scorer = JobFilter(config)
+    with closing(get_db()) as db, db:
+        sql = "SELECT * FROM apply_records WHERE status='pending'"
+        if record_id is not None:
+            rows = db.execute(sql + " AND id=?", (record_id,)).fetchall()
+        else:
+            rows = db.execute(sql if include_legacy else sql + " AND match_input IS NOT NULL").fetchall()
+        updates = []
+        for row in rows:
+            fields = json.loads(row["match_input"] or "{}")
+            fields.setdefault("keywords", config["search"].get("keywords", ""))
+            if description is not None:
+                fields["description"] = description
+            result = scorer.evaluate(dict(title=row["job_title"], company=row["company"],
+                                          salary=row["salary"], **fields))
+            updates.append((result["score"], json.dumps(fields, ensure_ascii=False),
+                            json.dumps(result, ensure_ascii=False), row["id"]))
+        db.executemany("""UPDATE apply_records SET score=?, match_input=?, match_result=?
+                          WHERE id=? AND status='pending'""", updates)
+        return db.total_changes
+
+
+async def refresh_scores(record_id=None, description=None):
+    async with workspace().scoring_lock:
+        config = ensure_apply_defaults(load_config())
+        return await asyncio.to_thread(rescore_pending, config, record_id, description)
+
+
+class JobDescription(BaseModel):
+    description: str = Field(max_length=12000)
+
+
+@app.get("/api/records/{record_id}/description")
+async def job_description(record_id: int):
+    with closing(get_db()) as db:
+        row = db.execute("SELECT match_input FROM apply_records WHERE id=? AND status='pending'",
+                         (record_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "岗位已不在待确认列表，请刷新")
+        return {"description": json.loads(row["match_input"] or "{}").get("description", "")}
+
+
+@app.put("/api/records/{record_id}/description")
+async def update_description(record_id: int, data: JobDescription):
+    require_idle()
+    if not await refresh_scores(record_id, data.description.strip()):
+        raise HTTPException(409, "岗位已不在待确认列表，请刷新")
+    return await get_record_detail(record_id)
 
 
 @app.get("/api/records")
@@ -1264,7 +1357,7 @@ def queue_task(config, batch=None, *, restart=False):
     state = workspace().state
     state.update(task_running=True, task_paused=False, waiting_for_login=False,
                  login_confirmed=False, resume_phase="starting", phase_after_login=None,
-                 interrupted_task_resumable=False, current_platform=config.platform,
+                 interrupted_task_resumable=False, manual_search_url=None, current_platform=config.platform,
                  task_phase="starting", task_message="正在恢复上次任务" if restart else "任务准备启动",
                  logs=[], last_task_config=config.model_dump(), last_batch=batch,
                  current_task_session_id=batch, last_task_success_count=0)
@@ -1319,12 +1412,28 @@ def process_selection(payload, action):
                           daily_limit=int(apply.get("daily_limit", 0)), dry_run=dry,
                           min_score=int(apply.get("min_score", 55)))
         batch = "selected_" + uuid4().hex
-        db.execute(f"UPDATE apply_records SET status='approved',session_id=?,error_message=NULL WHERE id IN ({marks})",
-                   [batch, *ids])
+        # Keep only the pre-send chat timeout for an explicitly approved retry.
+        db.execute(f"""UPDATE apply_records SET status='approved',session_id=?,
+                    error_message=CASE WHEN status IN ('failed','approved') AND error_message=?
+                                      THEN error_message ELSE NULL END
+                    WHERE id IN ({marks})""", [batch, CHAT_NOT_READY, *ids])
     queue_task(task, batch)
     label = "模拟投递" if dry else "投递"
     return {"success": True, "updated": len(ids), "status": "approved", "platform": platform,
             "auto_apply_started": True, "message": f"已开始{label} {len(ids)} 条岗位，可在工作台查看进度"}
+
+
+@app.post("/api/records/{record_id}/confirm-delivery")
+async def confirm_delivery(record_id: int):
+    # This action never queues work or changes the original application time.
+    with closing(get_db()) as db, db:
+        changed = db.execute("""UPDATE apply_records SET status='success', error_message=NULL
+                                WHERE id=? AND status='unconfirmed'""", (record_id,))
+        if not changed.rowcount:
+            raise HTTPException(409, "岗位状态已变化，请刷新后重新选择")
+    await publish_stats_update()
+    await broadcast_log("投递", "已根据你的核实更新 1 条投递记录，未重复发送。", "success")
+    return {"success": True}
 
 
 @app.post("/api/records/retry")
@@ -1556,6 +1665,7 @@ async def stop_task():
     workspace().state["login_confirmed"] = False
     workspace().state["resume_phase"] = "idle"
     workspace().state["phase_after_login"] = None
+    workspace().state["manual_search_url"] = None
     workspace().state["interrupted_task_resumable"] = False
 
     if workspace().state.get("current_applier"):
@@ -1674,6 +1784,9 @@ def is_security_verification_reason(reason: str) -> bool:
     )
 
 
+PLATFORM_LABELS = {"liepin": "LP", "boss": "BS"}
+
+
 def get_platform_apply_policy(full_config: dict, platform: str) -> dict:
     apply_cfg = full_config.get("apply", {})
     if platform == "boss":
@@ -1684,7 +1797,7 @@ def get_platform_apply_policy(full_config: dict, platform: str) -> dict:
         user_limit = int(apply_cfg.get("daily_limit", 0) or 0)
         return {
             "platform": "boss",
-            "label": "BOSS",
+            "label": PLATFORM_LABELS["boss"],
             "daily_limit": min(platform_limit, user_limit) if user_limit > 0 else platform_limit,
             "hourly_limit": max(
                 1, int(apply_cfg.get("boss_hourly_limit", 10) or 10)
@@ -1702,7 +1815,7 @@ def get_platform_apply_policy(full_config: dict, platform: str) -> dict:
     delay_max = max(delay_min, int(delay_cfg.get("max", 120) or 120))
     return {
         "platform": "liepin",
-        "label": "猎聘",
+        "label": PLATFORM_LABELS["liepin"],
         "daily_limit": max(1, int(apply_cfg.get("daily_limit", 50) or 50)),
         "hourly_limit": max(1, int(apply_cfg.get("hourly_limit", 4) or 4)),
         "batch_limit": max(1, int(apply_cfg.get("liepin_batch_limit", 4) or 4)),
@@ -1722,7 +1835,7 @@ def get_platform_successful_apply_count_since(platform: str, start_at: str) -> i
         """
         SELECT COUNT(*)
         FROM apply_records
-        WHERE status = 'success' AND applied_at >= ?
+        WHERE status IN ('success','unconfirmed') AND applied_at >= ?
           AND (
             LOWER(COALESCE(source, '')) LIKE ?
             OR LOWER(COALESCE(job_url, '')) LIKE ?
@@ -1760,7 +1873,7 @@ async def wait_for_next_platform_apply(policy: dict) -> bool:
     wait_seconds = random.uniform(policy["delay_min"], policy["delay_max"])
     await broadcast_log(
         "系统",
-        f"{policy['label']}将在 {wait_seconds:.0f} 秒后处理下一个岗位",
+        f"{policy['label']} 将在 {wait_seconds:.0f} 秒后处理下一个岗位",
     )
     deadline = asyncio.get_running_loop().time() + wait_seconds
     while asyncio.get_running_loop().time() < deadline:
@@ -1773,12 +1886,12 @@ async def wait_for_next_platform_apply(policy: dict) -> bool:
 
 
 async def stop_platform_task_for_security(platform: str, reason: str):
-    platform_name = "猎聘" if platform == "liepin" else "BOSS直聘"
+    platform_name = PLATFORM_LABELS[platform]
     batch = workspace().state.get("last_batch")
     resumable = not batch or bool(get_records_by_session_and_status(batch, "approved", 1))
     workspace().state["interrupted_task_resumable"] = resumable
     next_step = "恢复任务" if resumable else "到投递记录中重试"
-    message = f"{platform_name}要求安全验证，请在浏览器中完成验证后{next_step}"
+    message = f"{platform_name} 要求安全验证，请在浏览器中完成验证后{next_step}"
     await set_task_phase("interrupted", message, platform)
     await broadcast_log("系统", message, "error")
 
@@ -1789,8 +1902,11 @@ def make_progress_callback(loop: asyncio.AbstractEventLoop, source: str = "投�
     milestones = {
         "检测到安全验证页": "请在招聘平台完成安全验证",
         "准备打开职位详情页": "正在查看岗位详情",
+        "等待聊天窗口出现": "正在核对聊天窗口和职位",
+        "正在检查猎聘聊天窗口中的简历投递入口": "正在检查简历投递入口",
         "准备发送招呼语": "正在发送招呼语",
         "准备发送简历": "正在发送简历",
+        "正在核对简历发送结果": "正在核对简历发送结果",
         "准备在聊天窗口中发送简历": "正在发送简历",
         "准备先选择并发送简历": "正在发送简历",
     }
@@ -1846,6 +1962,11 @@ def get_apply_skip_reason(applier) -> str:
     return reason or "未记录具体跳过原因"
 
 
+def delivery_failure_message(platform, company, title, reason):
+    hint = DELIVERY_HINTS.get(reason) if platform == "liepin" else None
+    return f"投递未完成 {job_label(company, title)}。{hint or '请核对平台状态后再重试。'}"
+
+
 def job_label(company, title) -> str:
     label = f"{company} · {title}"
     if len(label) > 100 or re.search(r"[:/<>\n\r{}]|www\.", label, re.I):
@@ -1860,6 +1981,8 @@ async def report_skipped_job(company, title, status, reason):
         return
     if "已投递" in reason or "成功投递" in reason:
         suffix = "，已投递过"
+    elif "会话中已有简历记录" in reason:
+        suffix = "，请在 LP 核对已有的简历记录"
     elif "沟通" in reason:
         suffix = "，请在平台查看沟通记录"
     elif "停招" in reason or "下线" in reason:
@@ -1874,14 +1997,15 @@ def validate_record_against_runtime_filters(
     row: dict,
     min_score: int = 0,
 ) -> tuple[bool, str]:
+    fields = json.loads(row.get("match_input") or "{}")
     job = {
         "title": row.get("job_title") or "",
         "company": row.get("company") or "",
         "salary": row.get("salary") or "",
         "location": row.get("location") or "",
-        "description": row.get("message") or "",
-        "education": row.get("education") or "",
-        "experience": row.get("experience") or "",
+        "description": fields.get("description", ""),
+        "education": fields.get("education", ""),
+        "experience": fields.get("experience", ""),
         "score": row.get("score") or 0,
     }
     job_filter = JobFilter(full_config)
@@ -1902,8 +2026,16 @@ def validate_record_against_runtime_filters(
     return True, "符合当前投递筛选规则"
 
 
-async def start_browser(config):
-    await broadcast_log("系统", "正在打开浏览器，请稍候")
+async def start_browser(config, *, public_search=False):
+    if public_search:
+        # Search public listings in a temporary profile. Never copy or save
+        # the user's signed-in browser state in the search session.
+        config = public_search_config(config)
+        await broadcast_log("系统", "正在准备搜索公开职位")
+    elif config.get("browser", {}).get("headless"):
+        await broadcast_log("系统", "正在后台准备投递")
+    else:
+        await broadcast_log("系统", "正在打开浏览器，请稍候")
     browser = Browser(config)
     state = workspace().state
     # Cancelling a coroutine cannot stop an in-flight WebDriver startup.
@@ -1923,7 +2055,8 @@ async def start_browser(config):
         state["driver_cleanup"] = asyncio.create_task(release_late_driver())
         raise
     state["current_browser"] = browser
-    await broadcast_log("系统", "浏览器已打开")
+    if not public_search and not config.get("browser", {}).get("headless"):
+        await broadcast_log("系统", "浏览器已打开")
     return browser
 
 
@@ -1939,24 +2072,89 @@ async def run_apply_task(config: TaskConfig, batch=None):
             platform = (config.platform or "boss").strip().lower()
             if platform not in {"boss", "liepin"}:
                 platform = "boss"
-            platform_name = "猎聘" if platform == "liepin" else "BOSS直聘"
-            platform_home_url = (
-                "https://www.liepin.com/"
-                if platform == "liepin"
-                else "https://www.zhipin.com/"
-            )
+            platform_name = PLATFORM_LABELS[platform]
+            boss_home_url = "https://www.zhipin.com/"
 
-            outcomes = dict(success=0, dry_run=0, failed=0, skipped=0)
+            outcomes = dict(success=0, dry_run=0, unconfirmed=0, failed=0, skipped=0)
+
+            async def record_unconfirmed(record_id, applier, company, title):
+                reason = get_apply_failure_reason(applier)
+                update_apply_record_status(record_id, "unconfirmed", reason)
+                await broadcast_log("投递", f"待核实 {job_label(company, title)}。请在 LP 核对投递记录，系统不会重复发送。", "warning")
 
             async def finish_delivery():
                 pending = get_pending_review_count()
-                labels = {"success": "已投递", "dry_run": "已模拟", "failed": "失败", "skipped": "已跳过"}
+                labels = {"success": "已投递", "dry_run": "已模拟", "failed": "失败", "unconfirmed": "待核实", "skipped": "已跳过"}
                 parts = [f"{labels[key]} {count} 个" for key, count in outcomes.items() if count]
                 if pending:
                     parts.append(f"待确认 {pending} 个")
                 summary = "，".join(parts) or "没有需要继续处理的岗位"
                 await set_task_phase("review_pending" if pending else "completed", summary, platform)
-                await broadcast_log("投递", summary, "warning" if outcomes["failed"] else "info")
+                await broadcast_log("投递", summary, "warning" if outcomes["failed"] or outcomes["unconfirmed"] else "info")
+
+            async def wait_for_login(applier, next_phase, login_panel_opened=False) -> bool:
+                state = workspace().state
+                state.update(phase_after_login=next_phase, waiting_for_login=True, login_confirmed=False)
+                message = f"请在浏览器中登录 {platform_name}"
+                await set_task_phase("waiting_login", message, platform)
+                await broadcast_log("系统", message, "warning")
+                if login_panel_opened:
+                    await broadcast_log("系统", "已自动打开 BS 登录面板，请直接扫码或完成登录验证")
+                hint = ("登录后将自动继续，也可点击「已登录，继续」" if platform == "liepin"
+                        else "完成登录或扫码验证后，请点击「已登录，继续」")
+                await broadcast_log("系统", hint, "warning")
+                await workspace().manager.broadcast(
+                    json.dumps({"type": "login_required", "data": {"message": message}})
+                )
+                try:
+                    for elapsed in range(1, 301):
+                        await asyncio.sleep(1)
+                        if not state["task_running"]:
+                            return False
+                        if state["login_confirmed"]:
+                            await broadcast_log("系统", "已收到手动确认登录，继续执行", "success")
+                            return True
+                        if platform == "liepin" and elapsed % 3 == 0:
+                            if await asyncio.to_thread(applier.liepin_logged_in):
+                                state["login_confirmed"] = True
+                                await broadcast_log("系统", "检测到已登录，自动继续执行", "success")
+                                return True
+                        if elapsed % 30 == 0:
+                            await broadcast_log("系统", f"等待登录中... ({elapsed}/300秒)")
+                finally:
+                    state["waiting_for_login"] = False
+                    await workspace().manager.broadcast(json.dumps({"type": "login_resolved"}))
+
+                await broadcast_log("系统", "登录等待超时，请重新启动任务", "warning")
+                await set_task_phase("stopped", "登录等待超时，任务已停止", platform)
+                return False
+
+            async def prepare_delivery(full_config, db, url, next_phase):
+                async def open_session(visible=False):
+                    cfg = delivery_config(full_config, visible=visible)
+                    browser = await start_browser(cfg)
+                    applier = JobApplier(cfg, browser, db)
+                    applier.set_progress_callback(make_progress_callback(asyncio.get_running_loop()))
+                    workspace().state["current_applier"] = applier
+                    return browser, applier
+
+                await set_task_phase("authenticating", "正在检查 LP 职位和登录状态", platform)
+                browser, applier = await open_session()
+                if config.dry_run or await asyncio.to_thread(applier.prepare_liepin_job, url):
+                    return browser, applier
+
+                # Only a confirmed sign-out needs a foreground window. Release
+                # the profile before changing modes, even on manual confirmation.
+                await asyncio.to_thread(browser.close)
+                browser, applier = await open_session(visible=True)
+                await asyncio.to_thread(browser.open_liepin_login)
+                if not await wait_for_login(applier, next_phase):
+                    return None
+                await asyncio.to_thread(browser.close)
+                browser, applier = await open_session()
+                if not await asyncio.to_thread(applier.prepare_liepin_job, url):
+                    raise LiepinDeliveryPaused(LiepinDeliveryPaused.LOGIN)
+                return browser, applier
 
             async def apply_approved_records(full_config: dict, rows: List[dict]):
                 if not rows:
@@ -2024,47 +2222,56 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     full_config["apply"]["daily_limit"] = config.daily_limit
                 full_config["apply"]["min_score"] = config.min_score
 
-                browser = await start_browser(full_config)
+                db = Database(str(workspace().jobs))
+                if platform == "liepin":
+                    session = await prepare_delivery(
+                        full_config, db, rows[0].get("job_url"), "applying_approved"
+                    )
+                    if not session:
+                        return
+                    browser, applier = session
+                    await set_task_phase("applying_approved", "正在处理已确认岗位", platform)
+                else:
+                    browser = await start_browser(full_config)
 
-                try:
-                    if browser.is_session_alive():
-                        browser.driver.maximize_window()
-                except Exception as e:
-                    logger.warning("窗口最大化失败: {}", e)
+                    try:
+                        if browser.is_session_alive():
+                            browser.driver.maximize_window()
+                    except Exception as e:
+                        logger.warning("窗口最大化失败: {}", e)
+                        if not browser.is_session_alive():
+                            await broadcast_log(
+                                "系统", "浏览器窗口已关闭，请勿手动关闭浏览器窗口", "error"
+                            )
+                            browser.close()
+                            workspace().state["task_running"] = False
+                            return
+
+                    applier = JobApplier(full_config, browser, db)
+                    applier.set_progress_callback(
+                        make_progress_callback(asyncio.get_running_loop())
+                    )
+                    workspace().state["current_applier"] = applier
+
+                    if boss_attach_existing_mode:
+                        await broadcast_log(
+                            "系统",
+                            "正在打开招聘平台",
+                        )
+                    else:
+                        await broadcast_log("系统", f"正在打开 {platform_name}...")
+
                     if not browser.is_session_alive():
                         await broadcast_log(
-                            "系统", "浏览器窗口已关闭，请勿手动关闭浏览器窗口", "error"
+                            "系统", "浏览器会话已失效，请重新启动任务", "error"
                         )
                         browser.close()
                         workspace().state["task_running"] = False
                         return
 
-                db = Database(str(workspace().jobs))
-                applier = JobApplier(full_config, browser, db)
-                applier.set_progress_callback(
-                    make_progress_callback(asyncio.get_running_loop())
-                )
-                workspace().state["current_applier"] = applier
-
-                if boss_attach_existing_mode:
-                    await broadcast_log(
-                        "系统",
-                        "正在打开招聘平台",
-                    )
-                else:
-                    await broadcast_log("系统", f"正在打开{platform_name}...")
-
-                if not browser.is_session_alive():
-                    await broadcast_log(
-                        "系统", "浏览器会话已失效，请重新启动任务", "error"
-                    )
-                    browser.close()
-                    workspace().state["task_running"] = False
-                    return
-
-                if not boss_attach_existing_mode:
-                    await asyncio.to_thread(browser.open_url, platform_home_url)
-                    await asyncio.sleep(4)
+                    if not boss_attach_existing_mode:
+                        await asyncio.to_thread(browser.open_url, boss_home_url)
+                        await asyncio.sleep(4)
 
                 platform_policy = get_platform_apply_policy(full_config, platform)
                 batch_processed = 0
@@ -2114,6 +2321,7 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         "score": rec.get("score"),
                         "url": job_url,
                         "_ai_message": rec.get("message") or "",
+                        "_retry_liepin_chat": platform == "liepin" and rec.get("error_message") == CHAT_NOT_READY,
                     }
 
                     await broadcast_log("投递", f"正在处理 {job_label(company, title)}")
@@ -2131,6 +2339,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         await broadcast_log(
                             "投递", f"已成功投递 {job_label(company, title)}", "success"
                         )
+                    elif status == "unconfirmed":
+                        await record_unconfirmed(rid, applier, company, title)
                     elif status in {"skipped", "dry_run"}:
                         skip_reason = (
                             get_apply_skip_reason(applier)
@@ -2146,7 +2356,7 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         update_apply_record_status(rid, "failed", failure_reason)
                         await broadcast_log(
                             "投递",
-                            f"投递失败 {job_label(company, title)}，请核对平台状态后再重试",
+                            delivery_failure_message(platform, company, title, failure_reason),
                             "error",
                         )
                         consecutive_failures += 1
@@ -2228,6 +2438,7 @@ async def run_apply_task(config: TaskConfig, batch=None):
                 if not config.run_approved_only:
                     raise ValueError("请先配置岗位")
                 search_keywords = [""]
+            full_config["search"]["match_keywords"] = search_keywords
             full_config["search"]["keywords"] = search_keywords[0]
             if selected_preset:
                 full_config["search"]["default_job_preset_id"] = str(
@@ -2334,6 +2545,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
                             "salary": job.get("salary"),
                             "location": job.get("location"),
                             "score": job.get("score", 0),
+                            "match_input": job.get("match_input"),
+                            "match_result": job.get("match_result"),
                             "status": "pending",
                             "message": job.get("_ai_message", ""),
                             "job_url": job.get("url"),
@@ -2366,7 +2579,7 @@ async def run_apply_task(config: TaskConfig, batch=None):
                 await broadcast_log("搜索", text, "success" if pending else "info")
 
             if require_confirmation and platform == "boss" and boss_http_stable_mode:
-                await set_task_phase("searching", f"正在搜索{platform_name}岗位", platform)
+                await set_task_phase("searching", f"正在搜索 {platform_name} 岗位", platform)
                 db = Database(str(workspace().jobs))
                 job_filter = JobFilter(full_config)
                 applier = JobApplier(full_config, None, db)
@@ -2458,20 +2671,12 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     if browser_type == "edge"
                     else "Chrome"
                 )
-                browser = await start_browser(full_config)
-
-                try:
-                    if browser.is_session_alive():
+                browser = await start_browser(full_config, public_search=platform == "liepin")
+                if platform == "boss" and browser.is_session_alive():
+                    try:
                         browser.driver.maximize_window()
-                except Exception as e:
-                    logger.warning("窗口最大化失败: {}", e)
-                    if not browser.is_session_alive():
-                        await broadcast_log(
-                            "系统", "浏览器窗口已关闭，请勿手动关闭浏览器窗口", "error"
-                        )
-                        browser.close()
-                        workspace().state["task_running"] = False
-                        return
+                    except Exception as e:
+                        logger.warning("窗口最大化失败: {}", e)
 
             except asyncio.TimeoutError:
                 interrupted_reason = f"{browser_label} 打开超时，请关闭窗口后重试"
@@ -2491,16 +2696,17 @@ async def run_apply_task(config: TaskConfig, batch=None):
             )
             workspace().state["current_applier"] = applier
 
-            if boss_attach_existing_mode:
-                await broadcast_log(
-                    "系统",
-                    "请在已打开的浏览器窗口中完成登录",
+            if platform == "boss":
+                if boss_attach_existing_mode:
+                    await broadcast_log(
+                        "系统",
+                        "请在已打开的浏览器窗口中完成登录",
+                    )
+                else:
+                    await broadcast_log("系统", f"正在打开 {platform_name} 登录页面...")
+                await set_task_phase(
+                    "authenticating", f"正在准备登录 {platform_name}", platform
                 )
-            else:
-                await broadcast_log("系统", f"正在打开{platform_name}登录页面...")
-            await set_task_phase(
-                "authenticating", f"正在准备登录 {platform_name}", platform
-            )
 
             if not browser.is_session_alive():
                 await broadcast_log("系统", "浏览器会话已失效，请重新启动任务", "error")
@@ -2660,7 +2866,7 @@ async def run_apply_task(config: TaskConfig, batch=None):
                 time.sleep(0.8)
                 return True
 
-            if not boss_attach_existing_mode:
+            if platform == "boss" and not boss_attach_existing_mode:
                 current_url = browser.get_current_url()
                 is_already_on_boss = "zhipin.com" in current_url or "boss" in current_url.lower()
                 if is_already_on_boss:
@@ -2670,19 +2876,19 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         "info",
                     )
                 else:
-                    await asyncio.to_thread(browser.open_url, platform_home_url)
+                    await asyncio.to_thread(browser.open_url, boss_home_url)
                     await asyncio.sleep(5)
 
             login_panel_opened_early = await asyncio.to_thread(open_boss_login_panel)
             if login_panel_opened_early:
                 await broadcast_log(
                     "系统",
-                    "已自动打开 BOSS 登录面板，请直接扫码或完成登录验证",
+                    "已自动打开 BS 登录面板，请直接扫码或完成登录验证",
                     "info",
                 )
 
 
-            def detect_logged_in_now() -> bool:
+            def detect_boss_login() -> bool:
                 if not browser.is_session_alive():
                     return False
                 try:
@@ -2695,36 +2901,6 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     current = (browser.driver.current_url or "").lower()
                 except Exception:
                     current = ""
-
-                if platform == "liepin":
-                    if "/user/login" in current or "passport" in current:
-                        return False
-                    if (
-                        "header-quick-menu-not-login" in source_lower
-                        or "登录/注册" in source
-                    ):
-                        return False
-                    if any(
-                        token in source_lower
-                        for token in [
-                            "header-quick-menu-user",
-                            "header-quick-menu-avatar",
-                            "退出登录",
-                            "我的简历",
-                            "我的投递",
-                        ]
-                    ):
-                        return True
-                    try:
-                        user_elem = browser.driver.find_elements(
-                            "css selector",
-                            ".header-quick-menu-user, .header-quick-menu-avatar",
-                        )
-                        if user_elem:
-                            return True
-                    except Exception:
-                        pass
-                    return False
 
                 # BOSS login detection - be more strict
                 if any(
@@ -2805,137 +2981,42 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         return True
                 return False
 
-            is_logged_in = await asyncio.to_thread(detect_logged_in_now)
+            if platform == "liepin":
+                await set_task_phase("searching", "正在搜索 LP 公开职位", platform)
+                await broadcast_log("搜索", "正在搜索 LP 公开职位，无需登录")
+            else:
+                is_logged_in = await asyncio.to_thread(detect_boss_login)
 
-            if not is_logged_in:
-                login_panel_opened = login_panel_opened_early or await asyncio.to_thread(
-                    open_boss_login_panel
-                )
-                current_phase = str(workspace().state.get("task_phase") or "").strip()
-                if current_phase and current_phase not in {
-                    "idle",
-                    "starting",
-                    "authenticating",
-                    "waiting_login",
-                    "paused",
-                    "stopped",
-                    "completed",
-                }:
-                    workspace().state["phase_after_login"] = current_phase
-                else:
-                    workspace().state["phase_after_login"] = (
-                        "applying_approved" if config.run_approved_only else "searching"
+                if not is_logged_in:
+                    login_panel_opened = login_panel_opened_early or await asyncio.to_thread(
+                        open_boss_login_panel
                     )
-                workspace().state["waiting_for_login"] = True
-                workspace().state["login_confirmed"] = False
-                await set_task_phase(
-                    "waiting_login", f"请在浏览器中登录 {platform_name}", platform
-                )
-
-                await broadcast_log(
-                    "系统", f"请在浏览器中登录{platform_name}", "warning"
-                )
-                if login_panel_opened:
-                    await broadcast_log(
-                        "系统",
-                        "已自动打开 BOSS 登录面板，请直接扫码或完成登录验证",
-                        "info",
-                    )
-                manual_login_only = platform == "boss"
-                if manual_login_only:
-                    await broadcast_log(
-                        "系统",
-                        "完成登录或扫码验证后，请点击「已登录，继续」",
-                        "warning",
-                    )
-                else:
-                    await broadcast_log(
-                        "系统",
-                        "登录后将自动继续，也可点击「已登录，继续」",
-                        "warning",
-                    )
-                await workspace().manager.broadcast(
-                    json.dumps(
-                        {
-                            "type": "login_required",
-                            "data": {"message": f"请在浏览器中登录{platform_name}"},
-                        }
-                    )
-                )
-
-                login_timeout = 300
-                elapsed = 0
-                auto_check_every = 3
-                while elapsed < login_timeout:
-                    if not workspace().state["task_running"]:
-                        await broadcast_log("系统", "任务已取消", "warning")
-                        browser.close()
-                        workspace().state["waiting_for_login"] = False
+                    if not await wait_for_login(applier, "searching", login_panel_opened):
                         return
+                await set_task_phase("searching", "已登录，正在搜索岗位", platform)
 
-                    if elapsed % auto_check_every == 0:
-                        if workspace().state["login_confirmed"]:
+                try:
+                    if not await asyncio.to_thread(browser.is_session_alive):
+                        await broadcast_log(
+                            "系统", "正在重新连接招聘平台", "warning"
+                        )
+                        rebuilt = await asyncio.to_thread(browser.ensure_session)
+                        if not rebuilt:
+                            raise RuntimeError("浏览器会话重建失败")
+                        if not boss_attach_existing_mode:
+                            await asyncio.to_thread(browser.open_url, boss_home_url)
+                            await asyncio.sleep(2)
+                        else:
                             await broadcast_log(
-                                "系统", "已收到手动确认登录，继续执行", "success"
+                                "系统",
+                                "已重新连接现有 Chrome，会沿用当前页面继续执行",
+                                "info",
                             )
-                            break
-                        if not manual_login_only:
-                            auto_logged_in = await asyncio.to_thread(detect_logged_in_now)
-                            if auto_logged_in:
-                                workspace().state["login_confirmed"] = True
-                                await broadcast_log(
-                                    "系统", "检测到已登录，自动继续执行", "success"
-                                )
-                                break
+                    await asyncio.to_thread(browser.save_cookies)
+                except Exception:
+                    logger.exception("保存浏览器会话失败")
 
-                    await asyncio.sleep(1)
-                    elapsed += 1
-
-                    if elapsed % 30 == 0:
-                        await broadcast_log(
-                            "系统", f"等待登录中... ({elapsed}/{login_timeout}秒)"
-                        )
-
-                workspace().state["waiting_for_login"] = False
-                await workspace().manager.broadcast(json.dumps({"type": "login_resolved"}))
-
-                if not workspace().state["login_confirmed"] and (
-                    manual_login_only
-                    or not await asyncio.to_thread(detect_logged_in_now)
-                ):
-                    await broadcast_log(
-                        "系统",
-                        "登录等待超时，请重新启动任务或再次进入登录流程",
-                        "warning",
-                    )
-                    browser.close()
-                    workspace().state["task_running"] = False
-                    await set_task_phase("stopped", "登录等待超时，任务已停止", platform)
-                    return
-            await set_task_phase("searching", "已登录，正在搜索岗位", platform)
-
-            try:
-                if not await asyncio.to_thread(browser.is_session_alive):
-                    await broadcast_log(
-                        "系统", "正在重新连接招聘平台", "warning"
-                    )
-                    rebuilt = await asyncio.to_thread(browser.ensure_session)
-                    if not rebuilt:
-                        raise RuntimeError("浏览器会话重建失败")
-                    if not boss_attach_existing_mode:
-                        await asyncio.to_thread(browser.open_url, platform_home_url)
-                        await asyncio.sleep(2)
-                    else:
-                        await broadcast_log(
-                            "系统",
-                            "已重新连接现有 Chrome，会沿用当前页面继续执行",
-                            "info",
-                        )
-                await asyncio.to_thread(browser.save_cookies)
-            except Exception:
-                logger.exception("保存浏览器会话失败")
-
-            await broadcast_log("系统", f"{platform_name}登录成功，正在搜索职位...")
+                await broadcast_log("系统", f"{platform_name} 登录成功，正在搜索职位...")
             max_pages = int(full_config.get("search", {}).get("max_pages", 3) or 3)
             max_pages = max(1, max_pages)
             all_jobs = []
@@ -2974,18 +3055,19 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     try:
                         jobs = await asyncio.to_thread(applier.search_jobs, page)
                         loaded_pages += 1
-                    except RuntimeError as e:
-                        await broadcast_log(
-                            "搜索", f"第 {page} 页搜索中止，请检查登录状态", "warning"
-                        )
-                        if is_security_verification_reason(str(e)):
+                    except Exception as e:
+                        if isinstance(e, RuntimeError) and is_security_verification_reason(str(e)):
                             await stop_platform_task_for_security(platform, str(e))
                             browser.close()
                             return
-                        jobs = []
-                    except Exception as e:
+                        if platform == "liepin":
+                            logger.warning("猎聘搜索未完成: {}", type(e).__name__)
+                            interrupted_reason = "LP 职位页未能打开。请在 LP 查看本页，或稍后恢复任务。"
+                            workspace().state["manual_search_url"] = liepin_search_url(keyword, selected_city, page)
+                            await broadcast_log("搜索", interrupted_reason, "warning")
+                            return
                         await broadcast_log(
-                            "搜索", f"第 {page} 页加载失败，请检查网络", "error"
+                            "搜索", f"第 {page} 页加载失败，请检查网络与登录状态", "error"
                         )
                         if (
                             "invalid session" in str(e).lower()
@@ -3002,21 +3084,11 @@ async def run_apply_task(config: TaskConfig, batch=None):
                             return
                         jobs = []
 
-                    if not jobs and platform == "liepin":
-                        try:
-                            fallback_source = await asyncio.to_thread(
-                                browser.get_page_source
-                            )
-                            fallback_jobs = await asyncio.to_thread(
-                                applier._parse_liepin_job_list, fallback_source
-                            )
-                            if fallback_jobs:
-                                jobs = fallback_jobs
-                                loaded_pages += 1
-                        except Exception as e:
-                            await broadcast_log(
-                                "搜索", f"未能读取第 {page} 页，请刷新后重试", "warning"
-                            )
+                    if platform == "liepin" and not jobs:
+                        # A verified empty page ends this keyword. Never advance
+                        # through an unloaded page or process a partial delivery.
+                        await broadcast_log("搜索", f"第 {page} 页暂无职位")
+                        break
 
                     if not jobs:
                         await broadcast_log(
@@ -3058,6 +3130,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
             if not all_jobs:
                 await broadcast_log("系统", "没有搜索结果，请检查登录状态或调整关键词", "warning")
 
+            if platform == "liepin":
+                full_config["search"]["keywords"] = search_keywords
             filtered_jobs = await asyncio.to_thread(job_filter.filter_jobs, all_jobs)
             await broadcast_log("筛选", f"筛选后剩余 {len(filtered_jobs)} 个职位")
             queue = await asyncio.to_thread(
@@ -3076,6 +3150,12 @@ async def run_apply_task(config: TaskConfig, batch=None):
             if not queue:
                 await finish_review_search()
                 return
+            if platform == "liepin" and not applier.dry_run:
+                await asyncio.to_thread(browser.close)
+                session = await prepare_delivery(full_config, db, queue[0]["url"], "applying")
+                if not session:
+                    return
+                browser, applier = session
             await set_task_phase("applying", f"正在处理 {len(queue)} 个岗位", platform)
             platform_policy = get_platform_apply_policy(full_config, platform)
             batch_processed = 0
@@ -3129,6 +3209,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         f"已成功投递 {job_label(company, title)}",
                         "success",
                     )
+                elif status == "unconfirmed":
+                    await record_unconfirmed(record_id, applier, company, title)
                 elif status in {"skipped", "dry_run"}:
                     skip_reason = (
                         get_apply_skip_reason(applier)
@@ -3146,7 +3228,7 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     update_apply_record_status(record_id, "failed", failure_reason)
                     await broadcast_log(
                         "投递",
-                        f"投递失败 {job_label(company, title)}，请核对平台状态后再重试",
+                        delivery_failure_message(platform, company, title, failure_reason),
                         "error",
                     )
                     consecutive_failures += 1
@@ -3190,6 +3272,9 @@ async def run_apply_task(config: TaskConfig, batch=None):
         except asyncio.CancelledError:
             interrupted_reason = "用户主动停止任务"
             raise
+        except LiepinDeliveryPaused as exc:
+            interrupted_reason = str(exc)
+            await broadcast_log("投递", interrupted_reason, "warning")
         except Exception as e:
             logger.exception("任务执行失败")
             interrupted_reason = ("页面未能打开，请检查网络，确认能在浏览器访问招聘平台后重试"

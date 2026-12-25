@@ -1,10 +1,14 @@
 import re
 from typing import Dict, List, Optional
 from loguru import logger
+from .matching import Matcher, snapshot
 
 
 class JobFilter:
     def __init__(self, config: dict):
+        self._config = config
+        self._matcher = None
+        self.min_score = float(config.get("apply", {}).get("min_score", 0) or 0)
         self.config = config.get('filter', {})
         self.search_config = config.get('search', {})
         self.keywords = self.config.get('keywords', {})
@@ -65,12 +69,13 @@ class JobFilter:
 
         return False
 
-    def _keyword_candidates(self) -> List[str]:
-        raw_keywords = self.search_config.get('keywords', '')
+    def _keyword_candidates(self, raw_keywords=None) -> List[str]:
+        if raw_keywords is None:
+            raw_keywords = self.search_config.get('keywords', '')
         if isinstance(raw_keywords, list):
             values = [str(item or '').strip() for item in raw_keywords]
         else:
-            values = re.split(r'[\n,，;；]+', str(raw_keywords or ''))
+            values = re.split(r'[\n,，、;；]+', str(raw_keywords or ''))
         return [item for item in (value.strip() for value in values) if item]
 
     def _title_matches_target(self, title: str) -> bool:
@@ -126,47 +131,18 @@ class JobFilter:
             return 0, int(match.group(1))
         return 0, 99
 
-    def calculate_score(self, job: Dict) -> float:
-        score = 0.0
-        title = job.get('title', '').lower()
-        description = job.get('description', '').lower()
-        company = job.get('company', '').lower()
-        combined_text = f"{title} {description} {company}"
-        if self._title_matches_target(job.get('title', '')):
-            score += 45
+    def evaluate(self, job: Dict) -> dict:
+        if self._matcher is None:
+            self._matcher = Matcher(self._config)
+        return self._matcher.evaluate(job, self)
 
-        required = self.keywords.get('required', [])
-        preferred = self.keywords.get('preferred', [])
-        exclude = self.keywords.get('exclude', [])
-        required_score = 0
-        for kw in required:
-            if self._contains_fuzzy_keyword(combined_text, kw):
-                required_score += 1
-        if required:
-            score += (required_score / len(required)) * 15
-        preferred_score = 0
-        for kw in preferred:
-            if self._contains_fuzzy_keyword(combined_text, kw):
-                preferred_score += 1
-        if preferred:
-            score += (preferred_score / len(preferred)) * 20
-        for kw in exclude:
-            if self._contains_fuzzy_keyword(combined_text, kw):
-                score -= 50
-                logger.debug(f"职位包含排除关键词: {kw}")
-        salary_min, salary_max = self.parse_salary(job.get('salary', ''))
-        config_min = self.salary_range.get('min', 0)
-        config_max = self.salary_range.get('max', 999)
-        if salary_min >= config_min and (config_max <= 0 or salary_max <= config_max):
-            score += 20
-            if salary_min > config_min:
-                score += min(10, (salary_min - config_min) / 2)
-        exp_min, exp_max = self.parse_experience(job.get('experience', ''))
-        config_exp_min = self.experience.get('min', 0)
-        config_exp_max = self.experience.get('max', 99)
-        if exp_min >= config_exp_min and exp_max <= config_exp_max:
-            score += 10
-        return max(0, min(100, score))
+    def calculate_score(self, job: Dict) -> float:
+        return self.evaluate(job)["score"]
+
+    def score_job(self, job: Dict):
+        job["match_input"] = snapshot(job, self.search_config)
+        job["match_result"] = self.evaluate({**job, **job["match_input"]})
+        job["score"] = job["match_result"]["score"]
 
     def is_valid_job(self, job: Dict) -> tuple:
         title = job.get('title', '')
@@ -219,7 +195,7 @@ class JobFilter:
         for job in jobs:
             is_valid, reason = self.is_valid_job(job)
             if is_valid:
-                job['score'] = self.calculate_score(job)
+                self.score_job(job)
                 filtered.append(job)
             else:
                 logger.debug(f"职位被过滤: {job.get('title')} - {reason}")
@@ -230,5 +206,5 @@ class JobFilter:
     def rank_jobs(self, jobs: List[Dict]) -> List[Dict]:
         for job in jobs:
             if 'score' not in job:
-                job['score'] = self.calculate_score(job)
+                self.score_job(job)
         return sorted(jobs, key=lambda x: x.get('score', 0), reverse=True)

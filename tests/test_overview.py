@@ -57,11 +57,11 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
         data = response.json()
         self.assertEqual(data["today"], "2026-01-02")
-        self.assertEqual(data["totals"], dict(success=2, failed=1, dry_run=1, pending=1, approved=1))
+        self.assertEqual(data["totals"], dict(success=2, failed=1, dry_run=1, pending=1, approved=1, unconfirmed=0))
         self.assertEqual(len(data["days"]), 7)
-        self.assertEqual(data["days"][0], dict(date="2025-12-27", success=0, failed=1, dry_run=0))
+        self.assertEqual(data["days"][0], dict(date="2025-12-27", success=0, failed=1, dry_run=0, unconfirmed=0))
         self.assertEqual(data["days"][-2]["success"], 1)
-        self.assertEqual(data["days"][-1], dict(date="2026-01-02", success=0, failed=0, dry_run=1))
+        self.assertEqual(data["days"][-1], dict(date="2026-01-02", success=0, failed=0, dry_run=1, unconfirmed=0))
         self.assertEqual([row["id"] for row in data["recent"]], [7, 6, 5, 4, 3])
         for row in data["recent"]:
             self.assertEqual(set(row), {"id", "job_title", "company", "status", "applied_at"})
@@ -72,7 +72,7 @@ class OverviewTests(unittest.TestCase):
         self.assertFalse(any(other["totals"].values()))
         self.assertEqual(len(other["days"]), 7)
         for day in other["days"]:
-            self.assertEqual(day, dict(date=day["date"], success=0, failed=0, dry_run=0))
+            self.assertEqual(day, dict(date=day["date"], success=0, failed=0, dry_run=0, unconfirmed=0))
 
     def test_recent_links_always_match_first_page_for_tied_timestamps(self):
         space = self.register()
@@ -162,7 +162,7 @@ class OverviewTests(unittest.TestCase):
         result = asyncio.run(api.run_apply_job_with_heartbeat(delayed, {}, "公司", "岗位"))
         self.assertEqual(result, "dry_run")
 
-    def run_search(self, jobs, *, platform="boss", review=True):
+    def run_search(self, jobs, *, platform="boss", review=True, outcome="skipped"):
         config = api.load_config()
         config["search"]["boss_http_stable_mode"] = True
         browser = Mock()
@@ -180,7 +180,8 @@ class OverviewTests(unittest.TestCase):
 
         applier.search_jobs.side_effect = search
         applier.prepare_apply_queue.side_effect = lambda rows, limit: rows
-        applier.apply_job.return_value = "skipped"
+        applier.apply_job.return_value = outcome
+        applier.last_failure_reason = api.RESUME_UNCONFIRMED
         job_filter = Mock()
         job_filter.filter_jobs.side_effect = lambda rows: rows
 
@@ -248,6 +249,47 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(space.state["task_phase"], "review_pending")
         self.assertIn("已跳过 1 个", space.state["task_message"])
         self.assertNotIn("private", self.client.get("/api/task/status").text)
+
+    def test_unconfirmed_delivery_is_not_a_failure_and_cannot_be_replayed(self):
+        space = self.register()
+        job = dict(title="工程师", company="测试公司", job_id="301", url="https://www.liepin.com/job/301.shtml")
+        self.run_search([job], platform="liepin", review=False, outcome="unconfirmed")
+        self.assertIn("待核实 1 个", space.state["task_message"])
+        self.assertNotIn("失败", space.state["task_message"])
+        detail = self.client.get("/api/records/1").json()
+        self.assertEqual(detail["status"], "unconfirmed")
+        self.assertIn("避免重复投递", detail["failure_hint"])
+        self.assertEqual(self.client.get("/api/overview").json()["totals"]["unconfirmed"], 1)
+        self.assertEqual(self.client.get("/api/stats").json()["failed_count"], 0)
+        self.assertEqual(self.client.get("/api/records_retryable_ids").json()["record_ids"], [])
+        self.assertEqual(api.save_apply_records([dict(job, job_url=job["url"])]), 0)
+        self.assertTrue(api.Database(str(space.jobs)).has_contacted_apply_record(job["url"]))
+        with patch.object(api, "queue_task") as launch:
+            endpoint = "/api/records/1/confirm-delivery"
+            self.assertEqual(self.client.post("/api/records/retry", json={"record_ids":[1]}).status_code, 409)
+            self.client.post(endpoint).raise_for_status()
+            self.assertEqual(self.client.post(endpoint).status_code, 409)
+            self.assertEqual(self.client.post("/api/records/retry", json={"record_ids":[1]}).status_code, 409)
+            launch.assert_not_called()
+        updated = self.client.get("/api/records/1").json()
+        self.assertEqual(updated["status"], "success")
+        self.assertEqual(updated["applied_at"], detail["applied_at"])
+        self.assertNotIn("failure_hint", updated)
+        self.assertEqual(self.client.get("/api/stats").json()["success_count"], 1)
+
+    def test_legacy_ambiguous_result_is_protected_without_changing_real_failures(self):
+        space = self.register()
+        with closing(api.get_db()) as db, db:
+            db.executemany("""INSERT INTO apply_records(job_title, company, status, job_url, error_message)
+                              VALUES('测试', '公司', 'failed', 'https://www.liepin.com/a/1.shtml', ?)""",
+                           [(api.RESUME_UNCONFIRMED,), (api.CHAT_NOT_READY,), (api.ACTION_UNCONFIRMED,)])
+        space.ready = False
+        self.assertEqual(self.client.get("/api/records_retryable_ids").json()["record_ids"], [2])
+        with patch.object(api, "queue_task") as launch:
+            self.assertEqual(self.client.post("/api/records/retry", json={"record_ids":[1,2]}).status_code,409)
+            self.register("different@example.org")
+            self.assertEqual(self.client.post("/api/records/1/confirm-delivery").status_code,409)
+            launch.assert_not_called()
 
     def test_progress_only_forwards_product_milestones(self):
         space = self.register()

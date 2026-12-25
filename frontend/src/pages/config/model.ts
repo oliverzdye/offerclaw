@@ -40,7 +40,7 @@ export const cloud = import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true'
 export const singleChannel = import.meta.env.VITE_LIEPIN_ONLY === 'true'
 
 export function parseList(raw: string) {
-  return [...new Set(raw.split(/[\n,，;；]+/).map(word => word.trim()).filter(Boolean))]
+  return [...new Set(raw.split(/[\n,，、;；]+/).map(word => word.trim()).filter(Boolean))]
 }
 
 export function emptyPreset(city?: string): Preset {

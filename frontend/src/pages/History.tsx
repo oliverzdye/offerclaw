@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { RefreshCw } from 'lucide-react'
 import Choice from '../components/Choice'
+import { platformKey, platforms } from '../platforms'
 import RecordDate, { validDate } from '../components/RecordDate'
 import RecordTable, { statuses } from '../components/RecordTable'
 import { recordPlatform, useRecordActions } from '../components/RecordActions'
@@ -18,7 +19,14 @@ export default function History() {
   const [busy, setBusy] = useState(false)
   const [reload, setReload] = useState(0)
   const status = statusChoices.find(choice => choice.value === params.get('status'))?.value || ''
-  const platform = singleChannel ? 'liepin' : ['boss', 'liepin'].find(value => value === params.get('platform')) || ''
+  const routePlatform = platformKey(params.get('platform'))
+  const platform = singleChannel ? 'liepin' : routePlatform
+  useEffect(() => {
+    if (!routePlatform || params.get('platform') === platforms[routePlatform]) return
+    const next = new URLSearchParams(params)
+    next.set('platform', platforms[routePlatform])
+    setParams(next, { replace: true })
+  }, [params, routePlatform, setParams])
   const date = validDate(params.get('date') || '')
   const filters = new URLSearchParams()
   if (status) filters.set('status', status)
@@ -31,7 +39,9 @@ export default function History() {
     const next = new URLSearchParams(filters)
     if (value) next.set(key, value)
     else next.delete(key)
-    if (next.toString() !== query) setParams(next)
+    const selected = platformKey(next.get('platform'))
+    if (selected) next.set('platform', platforms[selected])
+    if (next.toString() !== params.toString()) setParams(next)
   }
 
   return (
@@ -169,7 +179,8 @@ function HistoryList({ query, reset, setBusy }: {
       {failed || !data?.records.length ? (
         <RecordState loading={!data && !failed} failed={failed} refresh={refresh} reset={reset} />
       ) : (
-        <RecordTable rows={data.records} count={data.total} scope={scope} selected={selected} onSelect={select}
+        <RecordTable onUpdate={row => setData(prev => prev && ({...prev,
+          records:prev.records.map(item => item.id === row.id ? row : item)}))} rows={data.records} count={data.total} scope={scope} selected={selected} onSelect={select}
           linkedDetail={linked ? { record: linked, close: closeLinked } : undefined}
           actions={actions} selectionPlatform={selectionPlatform} disabled={selecting}
           onSelectAll={data.total_pages > 1 && scope ? selectAll : undefined}
