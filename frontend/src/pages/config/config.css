@@ -1,0 +1,105 @@
+.cfg {
+  --cfg-pad: 26px;
+  container-type: inline-size;
+}
+.cfg-heading {margin-bottom:22px}
+.cfg-heading p {margin-top:6px;color:var(--text-secondary)}
+.cfg .cfg-main {padding:0;background:#fff}
+.cfg input,.cfg textarea {scroll-margin-block:84px}
+.cfg textarea.input {display:block;resize:vertical}
+.cfg input[type=number] {appearance:textfield;-moz-appearance:textfield}
+.cfg input::-webkit-inner-spin-button,.cfg input::-webkit-outer-spin-button {-webkit-appearance:none}
+.cfg-hint,.cfg-success,.cfg-error {font-size:13px;line-height:1.6}
+.cfg-hint {color:var(--text-secondary)}
+.cfg-success {color:var(--accent-success)}
+.cfg-error {color:var(--accent-danger);display:block;margin-top:5px}
+.cfg-tabs {display:flex;gap:24px;padding-inline:var(--cfg-pad);border-bottom:1px solid var(--border-default)}
+.cfg-tabs button {
+  position:relative;display:flex;align-items:center;justify-content:center;
+  gap:8px;min-height:58px;font-weight:550;padding-inline:6px;color:var(--text-secondary)
+}
+.cfg-tabs button[aria-pressed=true],.cfg-tabs button:hover {color:var(--accent-primary)}
+.cfg-tabs button[aria-pressed=true]::after {
+  content:"";position:absolute;bottom:-1px;inset-inline:0;
+  height:3px;border-radius:4px 4px 0 0;background:currentColor
+}
+.cfg-dot {position:absolute;right:-3px;top:12px;width:6px;height:6px;background:var(--accent-primary);border-radius:50%}
+.cfg-columns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.cfg-section {display:flex;min-width:0;flex-direction:column;gap:20px;padding:var(--cfg-pad)}
+.cfg-section + .cfg-section {border-left:1px solid var(--border-default)}
+.cfg-section h2 {display:flex;align-items:center;gap:9px}
+.cfg-section h2 svg {color:var(--accent-primary)}
+.cfg-job-heading,.cfg-job-tools {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.cfg-job-heading > button {margin-left:auto}
+.cfg-pair,.cfg-job-fields {display:grid;gap:18px;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}
+.cfg-job-fields {grid-template-columns:minmax(0,1.25fr) minmax(0,.8fr) minmax(0,2fr)}
+.cfg-add {display:grid;gap:18px}
+.cfg-pin {position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-tertiary);pointer-events:none}
+.cfg-job {border-top:1px solid var(--border-default);padding-top:14px}
+.cfg-job-tools {gap:6px;margin-bottom:7px}
+.cfg-job-status {display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.cfg-job-status.cfg-sticky:not(:empty) {
+  position:sticky;bottom:var(--mobile-nav-height);z-index:2;margin-bottom:-8px;padding:8px 0;background:white;
+}
+.cfg-job-status:empty {display:none}
+.cfg-job-status .cfg-error,.cfg-actions .cfg-error {margin:0}
+.cfg-job-tools .icon-button {width:34px;min-height:34px}
+.cfg-grip {color:var(--text-tertiary);cursor:grab;padding:7px 3px}
+.cfg-dragging {opacity:.5}
+.cfg-job-tools .cfg-remove:hover {background:var(--accent-danger-light);color:var(--accent-danger)}
+.cfg-toggle {display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.cfg-toggle .checkbox {margin-top:2px}
+.cfg-risk {
+  display:flex;gap:8px;align-items:flex-start;padding:12px;font-size:13px;
+  background:var(--accent-warning-light);color:var(--accent-warning);border-radius:10px
+}
+.cfg-risk svg {margin-top:2px}
+.cfg-rule {border-top:1px solid var(--border-default)}
+.cfg-file {display:flex;align-items:center;gap:12px;background:var(--bg-surface);padding:14px;border-radius:12px}
+.cfg-disclosure {
+  width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:550;
+  border-top:1px solid var(--border-default);padding-top:18px
+}
+.cfg-disclosure:hover {color:var(--accent-primary)}
+.cfg-disclosure .cfg-hint {font-weight:400}
+.cfg-actions {
+  display:flex;align-items:center;justify-content:flex-end;gap:16px;
+  position:sticky;bottom:var(--mobile-nav-height);z-index:3;padding:16px var(--cfg-pad);
+  background:#fff;border-top:1px solid var(--border-default);border-radius:0 0 16px 16px
+}
+@container (max-width: 760px) {
+  .cfg .cfg-main {--cfg-pad:20px}
+  .cfg-columns {grid-template-columns:minmax(0,1fr)}
+  .cfg-section + .cfg-section {border-left:0;border-top:1px solid var(--border-default)}
+  .cfg-job-fields {grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}
+  .cfg-job-fields > label:last-child {grid-column:span 2}
+}
+@container (max-width: 520px) {
+  .cfg .cfg-main {--cfg-pad:16px}
+  .cfg-heading {margin-bottom:16px}
+  .cfg-heading p {font-size:13px}
+  .cfg-section {gap:16px}
+  .cfg-job-heading {align-items:flex-start}
+  .cfg-job-heading > div {flex:1;min-width:130px}
+  .cfg-job-heading > button {font-size:13px;padding-inline:11px;gap:5px}
+  .cfg-job-status > a {width:100%}
+  .cfg-grip {display:none}
+  .cfg-file {padding:12px;gap:9px}
+  .cfg-job-fields,.cfg-pair {gap:12px}
+  .cfg-tabs {justify-content:space-between;gap:8px}
+  .cfg-tabs button {gap:5px;min-height:52px;padding-inline:2px;font-size:13px}
+  .cfg-dot {top:8px}
+  .cfg-disclosure {font-size:13px}
+  .cfg-disclosure .cfg-hint {font-size:12px}
+  .cfg-actions {padding-block:12px;gap:8px}
+  .cfg-actions .btn {padding-inline:10px}
+  .cfg-actions .btn-ghost {padding-inline:6px}
+  .cfg-actions [role=status] {margin-right:auto}
+}
+@container (max-width: 325px) {
+  .cfg-tabs svg,.cfg-file > svg,.cfg-actions svg {display:none}
+  .cfg-job-heading > div {flex-basis:100%}
+  .cfg-pair {grid-template-columns:1fr}
+  .cfg-job-tools .btn-sm {padding-inline:4px}
+  .cfg-job-tools .icon-button {width:30px}
+}

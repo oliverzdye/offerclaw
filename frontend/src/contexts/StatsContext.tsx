@@ -1,9 +1,10 @@
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react'
+import { createContext, useContext, useCallback, useRef, useState, useEffect, ReactNode } from 'react'
 import { Stats } from '../types'
 
 interface StatsContextType {
   stats: Stats
-  setStats: React.Dispatch<React.SetStateAction<Stats>>
+  available: boolean | null
+  receive: (next: Stats) => void
   refreshStats: () => Promise<void>
 }
 
@@ -29,26 +30,41 @@ const StatsContext = createContext<StatsContextType | undefined>(undefined)
 export function StatsProvider({ children }: { children: ReactNode }) {
   const [stats, setStats] = useState<Stats>(defaultStats)
 
-  const refreshStats = async () => {
-    try {
-      const res = await fetch(import.meta.env.BASE_URL + 'api/stats')
-      if (res.status === 401) return window.location.reload()
-      if (!res.ok) return
-      const data = await res.json()
-      setStats(data)
-    } catch (error) {
-      console.error('Failed to fetch stats:', error)
-    }
-  }
-
-  useEffect(() => {
-    refreshStats()
-    const interval = setInterval(refreshStats, 5000)
-    return () => clearInterval(interval)
+  const [available, setAvailable] = useState<boolean | null>(null)
+  const revision = useRef(0)
+  const receive = useCallback((next: Stats) => {
+    revision.current++
+    setAvailable(true)
+    setStats(next)
   }, [])
 
+  const refreshStats = useCallback(async () => {
+    const request = ++revision.current
+    try {
+      const res = await fetch(import.meta.env.BASE_URL + 'api/stats', { cache: 'no-store' })
+      if (res.status === 401) return window.location.reload()
+      if (!res.ok) throw new Error()
+      const next = await res.json()
+      if (request === revision.current) receive(next)
+    } catch {
+      if (request === revision.current) setAvailable(false)
+    }
+  }, [receive])
+
+  useEffect(() => {
+    function poll() { if (!document.hidden) void refreshStats() }
+    void refreshStats()
+    const timer = setInterval(poll, 5000)
+    document.addEventListener('visibilitychange', poll)
+    return () => {
+      revision.current++
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', poll)
+    }
+  }, [refreshStats])
+
   return (
-    <StatsContext.Provider value={{ stats, setStats, refreshStats }}>
+    <StatsContext.Provider value={{ stats, available, receive, refreshStats }}>
       {children}
     </StatsContext.Provider>
   )

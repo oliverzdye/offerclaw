@@ -1,119 +1,72 @@
-import { useState, useEffect, useCallback } from 'react'
-import { LogEntry, Stats } from '../types'
+import { useEffect, useState } from 'react'
+import { useStats } from '../contexts/StatsContext'
+import type { LogEntry } from '../types'
 
-let globalWs: WebSocket | null = null
-let globalListeners: Set<(data: { type: string; data?: unknown }) => void> = new Set()
-let globalConnected = false
-let globalLogs: LogEntry[] = []
-let reconnectTimeout: number | null = null
-let shouldReconnect = true
-
-function connectGlobal() {
-  if (globalWs && (globalWs.readyState === WebSocket.OPEN || globalWs.readyState === WebSocket.CONNECTING)) {
-    return
-  }
-
-  if (reconnectTimeout !== null) {
-    window.clearTimeout(reconnectTimeout)
-    reconnectTimeout = null
-  }
-
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const wsUrl = `${protocol}//${window.location.host}${import.meta.env.BASE_URL}ws/logs`
-  
-  const ws = new WebSocket(wsUrl)
-  globalWs = ws
-
-  ws.onopen = () => {
-    globalConnected = true
-    if (reconnectTimeout !== null) {
-      window.clearTimeout(reconnectTimeout)
-      reconnectTimeout = null
-    }
-    globalListeners.forEach(listener => listener({ type: 'connected' }))
-    console.log('WebSocket connected')
-  }
-
-  ws.onclose = () => {
-    globalConnected = false
-    globalListeners.forEach(listener => listener({ type: 'disconnected' }))
-    console.log('WebSocket disconnected')
-    if (shouldReconnect && reconnectTimeout === null) {
-      reconnectTimeout = window.setTimeout(() => {
-        reconnectTimeout = null
-        connectGlobal()
-      }, 3000)
-    }
-  }
-
-  ws.onerror = (error) => {
-    console.error('WebSocket error:', error)
-  }
-
-  ws.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data)
-      if (data.type === 'log') {
-        globalLogs = [...globalLogs.slice(-200), data.data]
-      }
-      globalListeners.forEach(listener => listener(data))
-    } catch (e) {
-      console.error('Failed to parse WebSocket message:', e)
-    }
-  }
-}
-
-export function useWebSocket(onStatsUpdate?: (stats: Stats) => void) {
-  const [logs, setLogs] = useState<LogEntry[]>(globalLogs)
-  const [connected, setConnected] = useState(globalConnected)
-  const [waitingForLogin, setWaitingForLogin] = useState(false)
-
+// Keep a single live feed only while the dashboard is mounted. On reconnect
+// restore the server's snapshot, including events missed while offline.
+export function useWebSocket() {
+  const { receive, refreshStats } = useStats()
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [connected, setConnected] = useState(false)
   useEffect(() => {
-    const listener = (data: { type: string; data?: unknown }) => {
-      if (data.type === 'connected') {
+    let socket: WebSocket
+    let retry: number
+    let backoff = 1500
+    const controller = new AbortController()
+    let revision = 0
+    async function restore() {
+      const snapshot = ++revision
+      try {
+        const response = await fetch(import.meta.env.BASE_URL + 'api/task/status', {signal: controller.signal})
+        if (!response.ok) return
+        const data = await response.json()
+        if (snapshot === revision && Array.isArray(data.logs)) setLogs(data.logs)
+      } catch { /* Try again when reconnected. */ }
+    }
+    function connect() {
+      const url = new URL(import.meta.env.BASE_URL + 'ws/logs', location.href)
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      socket = new WebSocket(url)
+      socket.onopen = () => {
+        backoff = 1500
         setConnected(true)
-      } else if (data.type === 'disconnected') {
+        void restore()
+        void refreshStats()
+      }
+      socket.onclose = event => {
         setConnected(false)
-      } else if (data.type === 'log') {
-        setLogs(prev => [...prev.slice(-200), data.data as LogEntry])
-      } else if (data.type === 'login_required') {
-        setWaitingForLogin(true)
-      } else if (data.type === 'login_resolved') {
-        setWaitingForLogin(false)
-      } else if (data.type === 'stats_update') {
-        if (onStatsUpdate && data.data) {
-          const stats = data.data as Stats
-          if (!stats.waiting_for_login) {
-            setWaitingForLogin(false)
+        if (event.code === 4401) return window.location.reload()
+        void restore()
+        retry = window.setTimeout(connect, backoff)
+        backoff = Math.min(30000, backoff * 2)
+      }
+      socket.onmessage = event => {
+        if (event.data === 'pong') return
+        try {
+          const {type, data} = JSON.parse(event.data)
+          if (type === 'log' && data) {
+            revision++
+            setLogs(prev => [...prev.slice(-99), data])
           }
-          onStatsUpdate(stats)
-        }
+          if (type === 'stats_update' && data) receive(data)
+          if (type === 'login_required' || type === 'login_resolved') void refreshStats()
+        } catch { /* Ignore incomplete messages. */ }
       }
     }
-
-    globalListeners.add(listener)
-    
-    if (!globalWs || globalWs.readyState === WebSocket.CLOSED) {
-      shouldReconnect = true
-      connectGlobal()
-    }
-
-    setConnected(globalConnected)
-    setLogs(globalLogs)
-
+    const start = window.setTimeout(connect, 0)
+    const heartbeat = window.setInterval(() => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send('ping')
+    }, 25000)
     return () => {
-      globalListeners.delete(listener)
+      controller.abort()
+      clearTimeout(start)
+      clearTimeout(retry)
+      clearInterval(heartbeat)
+      if (socket) {
+        socket.onclose = socket.onopen = socket.onmessage = null
+        socket.close()
+      }
     }
-  }, [onStatsUpdate])
-
-  const clearLogs = useCallback(() => {
-    globalLogs = []
-    setLogs([])
-  }, [])
-
-  const setWaitingForLoginExternal = useCallback((value: boolean) => {
-    setWaitingForLogin(value)
-  }, [])
-
-  return { logs, connected, clearLogs, waitingForLogin, setWaitingForLogin: setWaitingForLoginExternal }
+  }, [receive, refreshStats])
+  return { logs, connected }
 }

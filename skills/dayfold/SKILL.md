@@ -25,7 +25,7 @@ description: 自动化 BOSS 直聘职位筛选与投递。优先使用本地浏�
 - `require_confirmation`: 每个职位发起前要求人工确认。
 - `min_score`: 分数低于阈值直接跳过。
 6. 本地检查职位和聊天状态；“继续沟通”直接跳过，只有“立即沟通”才进入新会话。发送状态不明时停止该岗位并交人工检查，不自动重试。
-7. 只有聊天区域出现明确的简历发送凭据才标记成功；记录每岗位模型调用和 token，可从 `/api/metrics/automation` 查看汇总。
+7. 只有聊天区域出现明确的简历发送凭据才标记成功；记录每岗位模型调用和 token，仅在本地运维环境使用 `src.database.Database.get_automation_metrics()` 查看汇总。
 
 ## 安全规则
 

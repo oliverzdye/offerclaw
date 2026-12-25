@@ -4,6 +4,8 @@ cd "$(dirname "$0")"
 base=/opt/autojobfind
 site=/etc/nginx/conf.d/xianshouai.conf
 snippet=/etc/nginx/snippets/autojobfind.conf
+install -d -m 0755 "$base/public"
+install -m 0644 "$base/friend1/frontend/dist/"{flight.jpg,favicon.svg} "$base/public/"
 
 for slot in $(seq 3 50); do
     identity="autojob-friend$slot"

@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Loader2, LogOut } from 'lucide-react'
+import { Brand, flightArt } from './Brand'
+import './account.css'
 
 const base = import.meta.env.BASE_URL + 'api/auth/'
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('dayfold-account') : null
@@ -12,23 +14,33 @@ function refresh() {
 }
 
 export function Logout({ email }: { email: string }) {
-  const [failed, setFailed] = useState(false)
-  if (!email) return (
-    <form className="ml-auto" method="post" action={import.meta.env.BASE_URL + 'account/logout'}>
-      <button className="btn btn-secondary btn-sm">退出登录</button>
-    </form>
-  )
-  async function logout() {
+  const [status, setStatus] = useState<'idle'|'busy'|'error'>('idle')
+  async function logout(e: FormEvent) {
+    if (!email) return
+    e.preventDefault()
+    setStatus('busy')
     try {
       const response = await fetch(base + 'logout', { method: 'POST' })
       if (response.ok || response.status === 401) return refresh()
-    } catch { /* offer a retry */ }
-    setFailed(true)
+    } catch { /* allow another attempt */ }
+    setStatus('error')
   }
-  return <div className="ml-auto flex flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-3">
-    <span title={email} className="max-w-[35vw] truncate text-xs text-slate-300 sm:max-w-48">{email}</span>
-    <button className="btn btn-secondary btn-sm whitespace-nowrap" onClick={logout}>{failed ? '重试退出' : '退出登录'}</button>
-  </div>
+  const label = status === 'error' ? '退出失败，请重试' : '退出登录'
+  return <form className="account-id" onSubmit={logout} method="post" action={import.meta.env.BASE_URL + 'account/logout'}>
+    <b aria-hidden>{email[0]?.toUpperCase() || 'D'}</b>
+    <span title={email}>{email || '我的账号'}</span>
+    <button className="icon-button" disabled={status === 'busy'} title={label} aria-label={label}>
+      {status === 'busy' ? <Loader2 size={18} className="animate-spin"/> : <LogOut size={18}/>}
+    </button>
+    {status === 'error' && <small role="alert">{label}</small>}
+  </form>
+}
+
+const accountErrors: Record<number, string> = {
+  400: '请检查邮箱格式和密码长度',
+  401: '邮箱或密码有误，请重新输入',
+  409: '这个邮箱已经注册过了，请返回登录',
+  429: '尝试次数过多，请一分钟后重试',
 }
 
 export function Account({ children }: { children: (email: string) => ReactNode }) {
@@ -37,6 +49,7 @@ export function Account({ children }: { children: (email: string) => ReactNode }
   const [visible, setVisible] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [invalid, setInvalid] = useState('')
   useEffect(() => {
     let active = true
     async function check() {
@@ -47,9 +60,10 @@ export function Account({ children }: { children: (email: string) => ReactNode }
         if (!active) return
         const next = data.external ? '' : data.email
         if (email !== undefined && email !== next) return window.location.reload()
+        if (email === undefined) setError('')
         setEmail(next)
       } catch {
-        if (active && email === undefined) setError('暂时无法连接，请刷新重试')
+        if (active && email === undefined) setError('暂时无法连接，点击重试')
       }
     }
     void check()
@@ -61,57 +75,69 @@ export function Account({ children }: { children: (email: string) => ReactNode }
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
-    const fields = new FormData(event.currentTarget)
+    const form = event.currentTarget
+    const fields = new FormData(form)
+    const address = String(fields.get('email')).trim()
+    const password = String(fields.get('password'))
+    const badEmail = !/^[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+$/.test(address)
+    if (badEmail || password.length < 8) {
+      const field = badEmail ? 'email' : 'password'
+      setInvalid(field)
+      setError(badEmail ? '请输入完整的邮箱地址' : '密码需要至少 8 个字符')
+      form.querySelector<HTMLInputElement>('#' + field)?.focus()
+      return
+    }
     setBusy(true)
     setError('')
     try {
       const res = await fetch(base + (register ? 'register' : 'login'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(Object.fromEntries(fields)),
+        body: JSON.stringify({ email: address, password }),
       })
       if (res.ok) return refresh()
-      const result = await res.json()
-      setError(typeof result.detail === 'string' ? result.detail : '请检查邮箱和密码')
+      setError(accountErrors[res.status] || '暂时无法登录，请稍后重试')
     } catch {
-      setError('连接失败，请稍后重试')
+      setError('连接失败，请检查网络后重试')
     }
     setBusy(false)
   }
-
+  function clearError() { setError(''); setInvalid('') }
   if (typeof email === 'string') return children(email)
-  if (email === undefined) return <main className="grid min-h-screen place-items-center">
-    {error ? <button className="btn btn-secondary" onClick={() => window.location.reload()}>{error}</button> : '正在检查登录状态…'}
+  if (email === undefined) return <main className="grid min-h-[100dvh] place-items-center">
+    {error ? <button className="btn btn-secondary" onClick={() => window.location.reload()}>{error}</button> : <Loader2 aria-label="正在检查登录状态" className="animate-spin text-[var(--accent-primary)]"/>}
   </main>
-  return (
-    <main className="grid min-h-[100dvh] place-items-center px-5 py-10" style={{background: 'radial-gradient(ellipse at 50% 12%, #10333588, transparent 58%)'}}>
-      <section className="w-full max-w-[400px]">
-        <div className="mb-7 flex items-center justify-center gap-3 text-2xl font-semibold">
-          <img src={import.meta.env.BASE_URL + 'favicon.svg'} alt="" width="42" height="42" />Dayfold
+  return <main className="welcome">
+    <div className="welcome-art"><img alt="" src={flightArt}/></div>
+    <section>
+      <form onSubmit={submit} noValidate onInput={clearError}>
+        <Brand/>
+        <h1>{register ? '创建账号' : '登录工作台'}</h1>
+        <p>{register ? '设置邮箱和密码即可使用，无需验证邮箱。' : '查看任务进度，处理待确认事项。'}</p>
+        <label htmlFor="email" className="label">邮箱</label>
+        <div className="login-field">
+          <Mail size={18}/>
+          <input className="input" id="email" name="email" autoComplete="username" type="email" maxLength={254}
+            placeholder="name@example.com" required aria-invalid={invalid === 'email'} aria-describedby={invalid === 'email' ? 'account-error' : undefined}/>
         </div>
-        <form onSubmit={submit} className="rounded-3xl border border-[var(--border-default)] bg-[var(--bg-base)] p-6 shadow-2xl sm:p-8">
-          <h1 className="text-[23px] font-semibold">{register ? '创建账号' : '登录工作台'}</h1>
-          <p className="mt-2 mb-6 text-sm text-slate-400">{register ? '使用邮箱和密码注册，无需验证邮箱。' : '查看任务进度，处理待确认事项。'}</p>
-          <label htmlFor="email" className="label">邮箱</label>
-          <div className="relative mb-5">
-            <Mail size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input className="input !pl-10 !h-12 !text-base" id="email" name="email" autoComplete="username" type="email" maxLength={254} placeholder="name@example.com" required />
-          </div>
-          <label htmlFor="password" className="label">密码</label>
-          <div className="relative">
-            <LockKeyhole size={17} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input key={String(register)} className="input !px-10 !h-12 !text-base" id="password" name="password" type={visible ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'} required minLength={8} maxLength={128} placeholder={register ? '至少 8 个字符' : '请输入密码'} />
-            <button type="button" onClick={() => setVisible(!visible)} className="absolute right-0 top-0 grid h-12 w-11 place-items-center rounded-lg text-slate-400 hover:text-white focus-visible:ring-2 focus-visible:ring-teal-300" aria-label={visible ? '隐藏密码' : '显示密码'}>
-              {visible ? <EyeOff size={18} /> : <Eye size={18} />}
-            </button>
-          </div>
-          {error && <p role="alert" className="mt-3 text-sm text-rose-300">{error}</p>}
-          <button type="submit" disabled={busy} className="btn btn-primary mt-6 h-12 w-full">{busy ? '请稍候…' : register ? '注册并登录' : '登录'}<ArrowRight size={17}/></button>
-          <div className="mt-5 text-center text-sm text-slate-400">{register ? '已有账号？' : '还没有账号？'}
-            <button type="button" disabled={busy} className="rounded px-1 py-1 text-[var(--accent-primary)] hover:underline focus-visible:ring-2 focus-visible:ring-teal-300" onClick={() => { setRegister(!register); setVisible(false); setError('') }}>{register ? '返回登录' : '注册账号'}</button>
-          </div>
-        </form>
-        <p className="mt-6 flex items-center justify-center gap-2 text-xs text-slate-400"><ShieldCheck size={15}/>每个账号独立保存设置和历史记录</p>
-      </section>
-    </main>
-  )
+        <label htmlFor="password" className="label">密码</label>
+        <div className="login-field">
+          <LockKeyhole size={18}/>
+          <input key={String(register)} className="input" id="password" name="password" type={visible ? 'text' : 'password'}
+            autoComplete={register ? 'new-password' : 'current-password'} required minLength={8} maxLength={128} placeholder={register ? '至少 8 个字符' : '请输入密码'}
+            aria-invalid={invalid === 'password'} aria-describedby={invalid === 'password' ? 'account-error' : undefined}/>
+          <button type="button" onClick={() => setVisible(!visible)} className="icon-button" aria-label={visible ? '隐藏密码' : '显示密码'}>
+            {visible ? <EyeOff size={18}/> : <Eye size={18}/>}
+          </button>
+        </div>
+        {error && <div role="alert" id="account-error">{error}</div>}
+        <button type="submit" disabled={busy} className="btn btn-primary">
+          {busy ? <Loader2 className="animate-spin" size={18}/> : <>{register ? '注册并登录' : '登录'}<ArrowRight size={18}/></>}
+        </button>
+        <div className="switch-login">{register ? '已有账号？' : '还没有账号？'}
+          <button type="button" disabled={busy} onClick={() => { setRegister(!register); setVisible(false); clearError() }}>{register ? '返回登录' : '注册账号'}</button>
+        </div>
+        <small><ShieldCheck size={15}/>每个账号独立保存设置和历史记录</small>
+      </form>
+    </section>
+  </main>
 }

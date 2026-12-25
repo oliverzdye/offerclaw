@@ -8,6 +8,8 @@ install -d "$base"
 python3 -m venv "$base/venv"
 "$base/venv/bin/pip" install --disable-pip-version-check -r "$source_dir/requirements.txt" -r "$source_dir/backend/requirements.txt" webdriver-manager setuptools
 install -m 0644 "$source_dir/deploy/accounts.py" "$base/accounts.py"
+install -d -m 0755 "$base/public"
+install -m 0644 "$source_dir/frontend/dist/"{flight.jpg,favicon.svg} "$base/public/"
 
 for service in accounts friend1 friend2; do
     identity="autojob-$service"
