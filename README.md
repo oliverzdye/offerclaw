@@ -1,6 +1,6 @@
-# Auto Job Find (BOSS直聘 AI 自动投递)
+# Dayfold · 日常工作台
 
-这是一个基于 Selenium 的求职自动化投递工具，支持 BOSS 直聘与猎聘，包含前端工作台、后端 API、待确认队列和自动投递流程。
+集中管理任务、待确认事项和历史记录。
 
 当前仓库按“公开代码 + 本地私有配置”组织：
 - 代码、前后端页面、模板配置会进入 Git
@@ -21,11 +21,44 @@
 - `src/browser_actions.py`：通用浏览器动作执行器（OpenClaw 风格）
 - `config/config.example.yaml`：运行配置模板
 - `config/applicant_profile.template.json`：候选人画像模板
-- `skills/boss-auto-apply/SKILL.md`：技能说明（OpenClaw 风格）
+- `skills/dayfold/SKILL.md`：技能说明（OpenClaw 风格）
 - `frontend/`：前端工作台
 - `backend/api.py`：后端 API
 
-## 快速开始
+## Web 工作台
+
+推荐 Python 3.12、Node.js 22。先在项目根目录启动后端。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt -r backend/requirements.txt
+python -m uvicorn backend.api:app --host 127.0.0.1 --port 8000
+```
+
+另开终端启动前端。
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+打开 [工作台](http://localhost:3000/)，用邮箱与 8 至 128 个字符的密码注册。注册后直接登录，不验证邮箱归属。会话有效期 7 天，退出后失效。首次使用可在工作台点击「添加方案」，填入职位和城市。新账号默认先搜索、再人工确认。若要演练，在系统配置的投递配置中开启模拟投递并保存。
+
+待确认列表包含当前账号所有批次的未处理记录。每次投递请勾选同一平台的记录，核对数量和模式后再确认。已确认但未完成的记录可在历史记录中按「已确认待投递」筛选并选择。
+
+- 每个账号从公开模板开始。账号和会话保存在 `data/accounts.sqlite3`，个人配置、投递数据库、简历与浏览器资料位于 `data/users/<随机账号ID>/`。旧版根目录配置及记录不会自动关联任何邮箱。
+- Web 仅允许使用本人上传的简历。浏览器执行路径、资料目录和模型服务地址由服务端管理。命令行脚本仍使用本机独立配置。
+- 分享源码时请使用经过检查的独立仓库，避免分享整个工作目录、旧提交历史、数据库、私有配置和环境文件。拿到服务器文件权限的人可以直接读取本机文件。
+- 默认按个人电脑本地运行设计。请保持单进程，任务状态和实时连接驻留内存。多个账号共同使用同一主机时，桌面上的 Chrome 窗口和服务端模型额度仍由主机共享。请勿公开开发服务器。多人使用推荐各自在本机克隆运行。
+- 执行 `python -m unittest discover -s tests` 验证后端。安装 Chrome 后可在前端目录运行 `npm run e2e`，使用临时测试数据库。
+
+## ECS 子路径部署
+
+发布至 `/dayfold/` 时，在前端目录执行 `VITE_LIEPIN_ONLY=true VITE_CLOUD_APPLY_UNAVAILABLE=true npm run build -- --base=/dayfold/`。同步更新前端产物、账号服务和 Nginx 配置。旧入口会跳转到新首页，首次访问需要重新登录。
+
+## 命令行配置（可选）
 
 1. 安装依赖
 
@@ -62,21 +95,14 @@ apply:
   require_confirmation: false
 ```
 
-5. 启动后端
-
-```bash
-python3 backend/api.py
-```
-
-6. 启动前端
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
 ## 关键配置说明
+
+### 低成本投递与核验
+
+- 主投递流程使用本地 Selenium 与 DOM 状态判断，不会按每个点击调用 Computer Use 模型。审核队列先使用固定招呼语；审核后的文本会原样用于投递。
+- 只有没有配置或审核招呼语、并同时启用 `apply.ai.enabled` 与 `apply.auto_greet` 时，直接投递流程才在发送前调用一次文案模型。验证码、风控与未知发送状态交给人工，不做自动绕过或盲目重试。
+- BOSS 页面显示“继续沟通”会跳过；简历发送成功只接受可见聊天消息或提示中的明确凭据。若发送状态无法确认，该岗位保留已联系状态，避免重复打招呼。
+- `GET /api/metrics/automation` 汇总最近 1000 次岗位处理的模型调用、输入/输出 token、每成功岗位 token、人工复核和去重次数。该指标不包含外部 Codex/Computer Use skill 的 token；目前没有价格配置，因此不估算货币成本。
 
 `config/config.yaml` -> `apply`：
 - `daily_limit`：每日最大投递数
@@ -95,7 +121,7 @@ npm run dev
 
 ## OpenClaw 风格动作层
 
-项目已加入通用动作执行器（`/Users/yezhengdong/Documents/autojobfind/src/browser_actions.py`），支持：
+项目已加入通用动作执行器（`src/browser_actions.py`），支持：
 - `navigate`
 - `wait`（presence / clickable）
 - `click`
@@ -110,6 +136,28 @@ npm run dev
 
 - 单次执行：`python main.py --mode once`
 - 定时执行：`python main.py --mode scheduled`
+
+## BOSS 常驻代理
+
+如果你希望 BOSS 投递长期在后台跑，而不是每次都靠 Codex 手动续上，可以使用：
+
+```bash
+python3 scripts/boss_resident_ctl.py start --prepare-current-chrome
+```
+
+这条命令会：
+- 关闭并重启你当前的 Chrome
+- 把你当前 Chrome profile 同步到一个调试专用副本
+- 用这个副本开启远程调试端口
+- 启动常驻代理，并尽量继承当前登录态
+
+常用命令：
+
+```bash
+python3 scripts/boss_resident_ctl.py status
+python3 scripts/boss_resident_ctl.py logs --lines 120
+python3 scripts/boss_resident_ctl.py stop
+```
 
 ## 风险与建议
 

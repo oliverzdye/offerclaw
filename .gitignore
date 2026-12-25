@@ -36,7 +36,7 @@
 /D-id_Streaming_Chatgpt/
 /jarvis/
 /openheygen/
-/auto_job_find/my_cover.pdf
+/workspace/my_cover.pdf
 *.pyc
 .idea/
 .vs/
@@ -50,7 +50,7 @@ __pycache__/
 *.pyd
 
 # Project secrets and personal data
-auto_job_find/.env
+workspace/.env
 config/config.yaml
 config/applicant_profile.json
 data/
@@ -58,11 +58,12 @@ logs/
 backend/data/
 
 # Browser and driver caches
-auto_job_find/.wdm/
+workspace/.wdm/
 backend/data/chrome_profile/
 
 # Personal documents
-auto_job_find/resume/
+workspace/resume/*
+!workspace/resume/把简历放这里.txt
 data/resumes/
 *.pdf
 
@@ -73,3 +74,21 @@ frontend/playwright-report/
 frontend/test-results/
 frontend/.DS_Store
 backend/.DS_Store
+
+# Local credentials, database sidecars and private exports
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db
+*.db-*
+*.pkl
+*.doc
+*.docx
+*.pem
+*.key
+*.bundle
+.wdm/
+.playwright-cli/
+config/*.local.*
+config/*.bak*

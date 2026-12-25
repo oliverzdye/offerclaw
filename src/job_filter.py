@@ -14,6 +14,79 @@ class JobFilter:
         self.blacklist = self.config.get('blacklist', {})
         self.target_city = self.search_config.get('city_name', '北京')
 
+    def _normalized_text(self, value: str) -> str:
+        return re.sub(r'[^0-9a-zA-Z\u4e00-\u9fff]+', '', str(value or '').lower())
+
+    def _split_fuzzy_parts(self, value: str) -> List[str]:
+        raw = str(value or '').strip().lower()
+        if not raw:
+            return []
+
+        parts = re.split(r'[\s,，;；/、|｜·\-—_()（）\[\]【】]+', raw)
+        normalized_parts = []
+        seen = set()
+        for part in parts:
+            normalized = self._normalized_text(part)
+            if not normalized:
+                continue
+            if len(normalized) == 1 and normalized not in {'c', 'p', 'o', 'v'}:
+                continue
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            normalized_parts.append(normalized)
+        return normalized_parts
+
+    def _contains_fuzzy_keyword(self, text: str, keyword: str) -> bool:
+        text_norm = self._normalized_text(text)
+        keyword_norm = self._normalized_text(keyword)
+        if not text_norm or not keyword_norm:
+            return False
+
+        if keyword_norm in text_norm or text_norm in keyword_norm:
+            return True
+
+        keyword_parts = self._split_fuzzy_parts(keyword)
+        text_parts = self._split_fuzzy_parts(text)
+
+        if keyword_parts and any(part in text_norm for part in keyword_parts):
+            return True
+
+        if text_parts and any(part in keyword_norm for part in text_parts):
+            return True
+
+        if keyword_parts and text_parts:
+            if all(any(kp in tp or tp in kp for tp in text_parts) for kp in keyword_parts):
+                return True
+
+        chinese_chunks = re.findall(r'[\u4e00-\u9fff]{2,}', str(keyword or '').lower())
+        if chinese_chunks and all(self._normalized_text(chunk) in text_norm for chunk in chinese_chunks):
+            return True
+
+        return False
+
+    def _keyword_candidates(self) -> List[str]:
+        raw_keywords = self.search_config.get('keywords', '')
+        if isinstance(raw_keywords, list):
+            values = [str(item or '').strip() for item in raw_keywords]
+        else:
+            values = re.split(r'[\n,，;；]+', str(raw_keywords or ''))
+        return [item for item in (value.strip() for value in values) if item]
+
+    def _title_matches_target(self, title: str) -> bool:
+        if not self._normalized_text(title):
+            return False
+
+        candidates = self._keyword_candidates()
+        if not candidates:
+            return True
+
+        for keyword in candidates:
+            if self._contains_fuzzy_keyword(title, keyword):
+                return True
+
+        return False
+
     def parse_salary(self, salary_text: str) -> tuple:
         if not salary_text:
             return 0, 0
@@ -59,29 +132,32 @@ class JobFilter:
         description = job.get('description', '').lower()
         company = job.get('company', '').lower()
         combined_text = f"{title} {description} {company}"
+        if self._title_matches_target(job.get('title', '')):
+            score += 45
+
         required = self.keywords.get('required', [])
         preferred = self.keywords.get('preferred', [])
         exclude = self.keywords.get('exclude', [])
         required_score = 0
         for kw in required:
-            if kw.lower() in combined_text:
+            if self._contains_fuzzy_keyword(combined_text, kw):
                 required_score += 1
         if required:
-            score += (required_score / len(required)) * 40
+            score += (required_score / len(required)) * 15
         preferred_score = 0
         for kw in preferred:
-            if kw.lower() in combined_text:
+            if self._contains_fuzzy_keyword(combined_text, kw):
                 preferred_score += 1
         if preferred:
-            score += (preferred_score / len(preferred)) * 30
+            score += (preferred_score / len(preferred)) * 20
         for kw in exclude:
-            if kw.lower() in combined_text:
+            if self._contains_fuzzy_keyword(combined_text, kw):
                 score -= 50
                 logger.debug(f"职位包含排除关键词: {kw}")
         salary_min, salary_max = self.parse_salary(job.get('salary', ''))
         config_min = self.salary_range.get('min', 0)
         config_max = self.salary_range.get('max', 999)
-        if salary_min >= config_min and salary_max <= config_max:
+        if salary_min >= config_min and (config_max <= 0 or salary_max <= config_max):
             score += 20
             if salary_min > config_min:
                 score += min(10, (salary_min - config_min) / 2)
@@ -110,19 +186,12 @@ class JobFilter:
             if target_city_lower not in location_lower:
                 return False, f"城市不符合: {location} (目标: {self.target_city})"
 
-        required = self.keywords.get('required', [])
-        for kw in required:
-            kw_lower = kw.lower()
-            if kw_lower in combined_text:
-                continue
-            kw_parts = kw_lower.split()
-            if len(kw_parts) > 1:
-                if all(part in combined_text for part in kw_parts):
-                    continue
-            return False, f"缺少必要关键词: {kw}"
+        if not self._title_matches_target(title):
+            return False, f"岗位名称不匹配目标关键词: {title}"
+
         exclude = self.keywords.get('exclude', [])
         for kw in exclude:
-            if kw.lower() in combined_text:
+            if self._contains_fuzzy_keyword(combined_text, kw):
                 return False, f"包含排除关键词: {kw}"
         salary_min, salary_max = self.parse_salary(job.get('salary', ''))
         config_min = self.salary_range.get('min', 0)
@@ -132,29 +201,16 @@ class JobFilter:
         if salary_max > 0:
             if salary_max < config_min:
                 return False, f"薪资范围不符合: {job.get('salary')} (最高{salary_max}K < 最低期望{config_min}K)"
-            if salary_min > config_max:
+            if config_max > 0 and salary_min > config_max:
                 return False, f"薪资范围超出上限: {job.get('salary')}"
 
-        allowed_education = [str(item).strip() for item in self.education if str(item).strip()]
-        if allowed_education:
-            if not education:
-                return False, f"缺少学历信息 (要求: {'/'.join(allowed_education)})"
-            if not any(item in education for item in allowed_education):
-                return False, f"学历不符合: {education} (要求: {'/'.join(allowed_education)})"
-
-        config_exp_min = self.experience.get('min', 0)
-        config_exp_max = self.experience.get('max', 99)
-        exp_min, exp_max = self.parse_experience(experience)
-        if experience:
-            if exp_max < config_exp_min or exp_min > config_exp_max:
-                return False, f"经验不符合: {experience} (要求: {config_exp_min}-{config_exp_max}年)"
         blacklisted_companies = self.blacklist.get('companies', [])
         for blacklisted in blacklisted_companies:
-            if blacklisted.lower() in company.lower():
+            if self._contains_fuzzy_keyword(company, blacklisted):
                 return False, f"公司在黑名单中: {company}"
         blacklisted_titles = self.blacklist.get('titles', [])
         for blacklisted in blacklisted_titles:
-            if blacklisted.lower() in title.lower():
+            if self._contains_fuzzy_keyword(title, blacklisted):
                 return False, f"职位标题在黑名单中: {title}"
         return True, "符合条件"
 

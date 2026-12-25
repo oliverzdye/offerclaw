@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import Choice from '../../components/Choice'
+import { useConfirm } from '../../components/Confirm'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Play,
@@ -8,12 +10,11 @@ import {
   AlertCircle,
   LogIn,
   CheckCircle,
-  Circle,
   ArrowRight,
-  Search,
   ListChecks,
   History,
   Settings,
+  ShieldCheck,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { useStats } from '../../contexts/StatsContext'
@@ -22,13 +23,14 @@ import { JobPreset, TaskConfig } from '../../types'
 
 const phaseTitleMap: Record<string, string> = {
   idle: '准备就绪',
+  interrupted: '任务已中断',
   starting: '任务启动中',
   authenticating: '准备登录',
   waiting_login: '等待你登录',
-  searching: '正在搜索职位',
+  searching: '正在搜索',
   review_pending: '等待人工确认',
-  applying_approved: '正在投递已确认岗位',
-  applying: '正在自动投递',
+  applying_approved: '正在处理已确认事项',
+  applying: '正在自动提交',
   paused: '任务已暂停',
   stopped: '任务已停止',
   completed: '任务已完成',
@@ -36,32 +38,30 @@ const phaseTitleMap: Record<string, string> = {
 }
 
 const phaseHintMap: Record<string, string> = {
-  idle: '可以直接开始新一轮搜索任务，参数从系统配置自动读取。',
-  starting: '浏览器和任务上下文正在初始化，通常会在几十秒内进入下一阶段。',
-  authenticating: '系统正在打开目标平台并准备检查登录态。',
-  waiting_login: '你只需要在浏览器里完成登录或验证码，点“已登录，继续”即可。',
-  searching: '正在抓取职位并生成候选列表，完成后会进入“待确认”。',
-  review_pending: '候选岗位已经生成，接下来去“待确认”页做筛选。',
-  applying_approved: '这轮任务正在消费你已经确认通过的岗位，不会重新搜索。',
-  applying: '系统正在顺序执行投递动作，可以在右侧日志里看实时进展。',
-  paused: '任务保留现场，恢复后会从当前流程继续。',
-  stopped: '任务已经停止，浏览器和当前流程不会继续推进。',
-  completed: '这一轮已经跑完，可以检查投递记录或继续发起新任务。',
-  running: '任务正在推进中，具体步骤请看实时日志。',
+  waiting_login: '登录后点“已登录，继续”',
+  review_pending: '前往「待确认」查看结果',
+  paused: '可继续或停止当前任务',
+  interrupted: '可以恢复上次中断任务，或直接开始新任务',
 }
 
 export default function Dashboard() {
   const { stats, setStats, refreshStats } = useStats()
-  const { logs, connected, clearLogs, waitingForLogin, setWaitingForLogin } = useWebSocket((newStats) => {
+  const { logs, clearLogs, waitingForLogin, setWaitingForLogin } = useWebSocket((newStats) => {
     setStats(newStats)
   })
+  const { ask, dialog } = useConfirm()
+  const [defaults, setDefaults] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [starting, setStarting] = useState(false)
+  const [reviewFirst, setReviewFirst] = useState(true)
+  const [bossReview, setBossReview] = useState(true)
   const [taskMessage, setTaskMessage] = useState('')
   const [taskError, setTaskError] = useState('')
+  const [bossChecking, setBossChecking] = useState(false)
   const [jobPresets, setJobPresets] = useState<JobPreset[]>([])
   const logContainerRef = useRef<HTMLDivElement>(null)
 
   const [taskConfig, setTaskConfig] = useState<TaskConfig>({
-    keywords: 'AI产品经理',
+    keywords: '',
     job_preset_id: '',
     city: '北京',
     daily_limit: 0,
@@ -82,7 +82,7 @@ export default function Dashboard() {
 
   const normalizePlatform = (value: unknown): TaskConfig['platform'] => {
     const v = String(value || '').trim().toLowerCase()
-    if (v === 'boss') return 'boss'
+    if (v === 'boss' && import.meta.env.VITE_LIEPIN_ONLY !== 'true') return 'boss'
     return 'liepin'
   }
 
@@ -97,13 +97,14 @@ export default function Dashboard() {
 
   const fetchTaskDefaults = async () => {
     try {
-      const res = await fetch('/api/config')
-      if (!res.ok) return
+      const res = await fetch(import.meta.env.BASE_URL + 'api/config')
+      if (!res.ok) throw new Error()
       const config = (await res.json()) as Record<string, unknown>
       const search = (config.search || {}) as Record<string, unknown>
       const apply = (config.apply || {}) as Record<string, unknown>
       const filter = (config.filter || {}) as Record<string, unknown>
       const salary = (filter.salary_range || {}) as Record<string, unknown>
+      const fallbackCity = pickCityName(search, '北京')
       const rawPresets = Array.isArray(search.job_presets) ? search.job_presets : []
       const presets = rawPresets
         .map((preset, index) => {
@@ -114,19 +115,23 @@ export default function Dashboard() {
             id: String(row.id || `job_${index + 1}`),
             name: String(row.name || keywords.split('\n')[0] || `岗位 ${index + 1}`),
             keywords,
+            city_name: String(row.city_name || fallbackCity).trim() || fallbackCity,
           } satisfies JobPreset
         })
         .filter(Boolean) as JobPreset[]
       const defaultPresetId = String(search.default_job_preset_id || presets[0]?.id || '')
       const selectedPreset = presets.find((preset) => preset.id === defaultPresetId) || presets[0]
 
+      setDefaults('ready')
+      setReviewFirst(apply.require_confirmation !== false)
+      setBossReview(search.boss_review_first !== false)
       setJobPresets(presets)
 
       setTaskConfig((prev) => ({
         ...prev,
-        keywords: selectedPreset?.keywords || String(search.keywords || prev.keywords),
+        keywords: selectedPreset?.keywords || String(search.keywords || ''),
         job_preset_id: selectedPreset?.id || '',
-        city: pickCityName(search, prev.city),
+        city: selectedPreset?.city_name || pickCityName(search, prev.city),
         daily_limit: parseNonNegativeInt(apply.daily_limit, prev.daily_limit),
         dry_run: Boolean(apply.dry_run),
         min_score: parseNonNegativeInt(apply.min_score, prev.min_score),
@@ -136,7 +141,7 @@ export default function Dashboard() {
         max_pages: Math.max(1, parseNonNegativeInt(search.max_pages, prev.max_pages)),
       }))
     } catch (error) {
-      console.error('Failed to fetch task defaults:', error)
+      setDefaults('error')
     }
   }
 
@@ -178,7 +183,7 @@ export default function Dashboard() {
       lastLog.source === '系统' && lastLog.message.includes('翻页前等待')
       || (lastLog.source === '投递' && lastLog.message.includes('仍在处理'))
 
-    if (stats.task_phase === 'idle' && looksLikeWaitState) {
+    if (stats.task_phase === 'interrupted' && looksLikeWaitState) {
       setTaskError('上一轮任务已经中断。最后停留在等待步骤，常见原因是网络抖动或浏览器会话失效。')
     }
   }, [logs, stats.task_running, stats.waiting_for_login, stats.task_phase])
@@ -193,7 +198,7 @@ export default function Dashboard() {
   }
 
   const requestTaskApi = async (path: string, method: 'POST', body?: unknown) => {
-    const res = await fetch(path, {
+    const res = await fetch(import.meta.env.BASE_URL + path.slice(1), {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
@@ -201,37 +206,68 @@ export default function Dashboard() {
     const raw = await res.text()
     const data = parseJsonSafe(raw)
 
-    if (!res.ok) {
-      const detail = (data?.detail as string) || `请求失败 (${res.status})`
+    if (!res.ok || data?.success === false) {
+      const detail = typeof data?.message === 'string' ? data.message : typeof data?.detail === 'string' ? data.detail : '请求未完成，请刷新后重试'
       throw new Error(detail)
     }
     if (!data) {
-      throw new Error('后端响应为空，请确认后端服务已启动')
+      throw new Error('暂时无法连接，请稍后重试')
     }
     return data
   }
 
-  const handleStart = async () => {
+  const needsReview = reviewFirst || (taskConfig.platform === 'boss' && bossReview)
+  const startTask = async () => {
     setTaskError('')
     setTaskMessage('')
     setWaitingForLogin(false)
-    if (jobPresets.length > 0 && !taskConfig.job_preset_id) {
+    if (!canStartFresh) {
       setTaskError('请先选择一个要投递的岗位')
       return
     }
     try {
+      setStarting(true)
       const data = await requestTaskApi('/api/task/start', 'POST', {
         ...taskConfig,
-        run_approved_only: false,
+        review_first: needsReview,
       })
       if (data.success === true) {
         refreshStats()
-        setTaskMessage((data.message as string) || '任务已启动')
+        setTaskMessage(
+          (data.message as string) ||
+            '已开始新任务'
+        )
       } else {
         setTaskError((data.message as string) || '启动失败')
       }
     } catch (error) {
-      setTaskError(`启动失败: ${(error as Error).message}`)
+      setTaskError(error instanceof TypeError ? '连接失败，请检查网络后重试' : (error as Error).message)
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const handleStart = () => {
+    if (needsReview || taskConfig.dry_run) return startTask()
+    ask({title: '确认直接投递？', detail: `${taskConfig.city} · ${selectedPreset?.name}。匹配的岗位将直接投递，可能发送消息或简历。可在投递配置中开启人工确认。`,
+      action: '确认投递', accept: startTask})
+  }
+
+  const handleCheckBoss = async () => {
+    setTaskError('')
+    setTaskMessage('')
+    setBossChecking(true)
+    try {
+      const data = await requestTaskApi('/api/boss/check', 'POST', {})
+      if (data.success === true) {
+        setTaskMessage((data.message as string) || 'BOSS Chrome 登录态正常')
+      } else {
+        setTaskError((data.message as string) || 'BOSS 检测未通过')
+      }
+    } catch (error) {
+      setTaskError(`BOSS 检测失败: ${(error as Error).message}`)
+    } finally {
+      setBossChecking(false)
     }
   }
 
@@ -256,6 +292,23 @@ export default function Dashboard() {
       setTaskMessage((data.message as string) || '任务已恢复')
     } catch (error) {
       setTaskError(`恢复失败: ${(error as Error).message}`)
+    }
+  }
+
+  const handleRestartInterruptedTask = async () => {
+    setTaskError('')
+    setTaskMessage('')
+    setWaitingForLogin(false)
+    try {
+      const data = await requestTaskApi('/api/task/restart-last', 'POST')
+      if (data.success === true) {
+        refreshStats()
+        setTaskMessage((data.message as string) || '正在恢复上次中断任务')
+      } else {
+        setTaskError((data.message as string) || '恢复中断任务失败')
+      }
+    } catch (error) {
+      setTaskError(`恢复中断任务失败: ${(error as Error).message}`)
     }
   }
 
@@ -307,75 +360,61 @@ export default function Dashboard() {
       .map((item) => item.trim())
       .filter((item, index, arr) => item.length > 0 && arr.indexOf(item) === index)
 
-  const currentPlatform = stats.current_platform || taskConfig.platform
-  const currentPlatformLabel = currentPlatform === 'boss' ? 'BOSS直聘' : '猎聘'
   const phaseTitle = phaseTitleMap[stats.task_phase] || stats.task_message || '准备就绪'
-  const phaseHint = phaseHintMap[stats.task_phase] || '你可以从这里控制任务，右侧查看实时进展。'
-  const effectiveWaitingForLogin = waitingForLogin || stats.waiting_for_login
+  const phaseHint = phaseHintMap[stats.task_phase] || ''
+  const effectiveWaitingForLogin =
+    (waitingForLogin || stats.waiting_for_login) &&
+    !['idle', 'stopped', 'completed'].includes(stats.task_phase)
   const keywordList = parseKeywordList(taskConfig.keywords)
   const selectedPreset = jobPresets.find((preset) => preset.id === taskConfig.job_preset_id) || null
 
-  const primaryActionLabel = useMemo(() => {
-    if (effectiveWaitingForLogin) return '等待登录'
-    if (stats.task_paused) return '继续任务'
-    if (stats.task_running) return '任务运行中'
-    return '开始搜索任务'
-  }, [effectiveWaitingForLogin, stats.task_paused, stats.task_running])
+  const isTaskPaused = stats.task_running && stats.task_paused
+  const isTaskActive = stats.task_running && !stats.task_paused && !effectiveWaitingForLogin
+  const isIdleLike = !stats.task_running && !effectiveWaitingForLogin
+  const canEditTaskConfig = isIdleLike && !starting && !bossChecking
+  const canStartFresh = canEditTaskConfig && defaults === 'ready' && !!selectedPreset && keywordList.length > 0
+  const canResumeInterruptedTask = isIdleLike && stats.interrupted_task_resumable
+  const canResumeApproved = isIdleLike && stats.resumable_approved_count > 0
+  const canStopTask = stats.task_running || stats.task_paused || effectiveWaitingForLogin
 
   const quickLinks = [
     {
       to: '/review',
       title: '待确认',
-      description: stats.pending_review_count > 0 ? `当前还有 ${stats.pending_review_count} 条待你判断` : '候选岗位会先进入这里',
       icon: ListChecks,
     },
     {
       to: '/history',
-      title: '投递记录',
-      description: '复盘成功、失败、跳过和重投结果',
+      title: '历史记录',
       icon: History,
     },
     {
       to: '/config',
       title: '系统配置',
-      description: '关键词、城市、页数、频率都在这里统一配置',
       icon: Settings,
     },
   ]
 
   return (
     <div className="space-y-6 animate-fade-in">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-tertiary)]">
-            <Search className="w-3.5 h-3.5" />
-            任务控制中心
-          </div>
-          <h1
-            className="mt-3 text-[22px] font-semibold text-[var(--text-primary)]"
-            style={{ fontFamily: 'var(--font-display)' }}
-          >
-            工作台
-          </h1>
-          <p className="mt-1 text-[13px] text-[var(--text-tertiary)]">
-            这里专门负责启动、暂停、恢复和观察任务。人工筛选已经拆到独立的“待确认”页面。
-          </p>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2 whitespace-nowrap">
-            <Circle
-              className="w-2.5 h-2.5 fill-current"
-              style={{ color: connected ? 'var(--accent-success)' : 'var(--accent-danger)' }}
-            />
-            <span className="whitespace-nowrap text-[13px] text-[var(--text-secondary)]">{connected ? '实时连接正常' : '实时连接中断'}</span>
-          </div>
-          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-secondary)] whitespace-nowrap">
-            {currentPlatformLabel}
-          </div>
-        </div>
+      <div>
+        <h1
+          className="text-[22px] font-semibold text-[var(--text-primary)]"
+          style={{ fontFamily: 'var(--font-display)' }}
+        >
+          工作台
+        </h1>
       </div>
 
+      {dialog}
+      {defaults === 'ready' && !jobPresets.length && isIdleLike && (
+        <div className="flex flex-col gap-4 rounded-2xl border border-teal-300/20 bg-teal-400/5 p-5 sm:flex-row sm:items-center sm:justify-between">
+          <div><h2 className="font-semibold">创建第一个搜索方案</h2>
+          <p className="mt-1 text-sm text-slate-300">设置关键词和城市，筛选符合条件的结果。</p></div>
+          <Link to="/config?add=1" className="btn btn-primary shrink-0">添加方案 <ArrowRight size={16} /></Link>
+        </div>
+      )}
+      {defaults === 'error' && <button className="btn btn-secondary w-full" onClick={fetchTaskDefaults}>方案加载失败，点击重试</button>}
       {taskError && (
         <div className="flex items-center gap-3 rounded-2xl border border-[rgba(255,77,106,0.2)] bg-[var(--accent-danger-light)] p-4">
           <AlertCircle className="h-5 w-5 flex-shrink-0 text-[var(--accent-danger)]" />
@@ -394,124 +433,193 @@ export default function Dashboard() {
         <div className="card space-y-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
             <div>
-              <div className="text-[12px] uppercase tracking-[0.18em] text-[var(--text-tertiary)]">Current Phase</div>
+              <div className="text-[12px] uppercase tracking-[0.18em] text-[var(--text-tertiary)]">当前进度</div>
               <div className="mt-2 text-[24px] font-semibold text-[var(--text-primary)]">{phaseTitle}</div>
-              <p className="mt-2 max-w-2xl text-[14px] leading-6 text-[var(--text-secondary)]">
-                {stats.task_message || phaseHint}
-              </p>
-            </div>
-            <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] px-4 py-3">
-              <div className="text-[12px] text-[var(--text-tertiary)]">建议动作</div>
-              <div className="mt-1 text-[14px] font-medium text-[var(--text-primary)]">{primaryActionLabel}</div>
-              <div className="mt-1 text-[12px] text-[var(--text-tertiary)]">{phaseHint}</div>
+              {(stats.task_message || phaseHint) && (
+                <p className="mt-2 max-w-2xl text-[14px] leading-6 text-[var(--text-secondary)]">
+                  {stats.task_message || phaseHint}
+                </p>
+              )}
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3 [&>div]:max-sm:flex-col [&>div]:max-sm:gap-2 [&>div]:max-sm:px-1">
+            <div className="flex items-center justify-between rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
               <div className="text-[12px] text-[var(--text-tertiary)]">今日成功</div>
-              <div className="mt-2 text-[26px] font-semibold text-[var(--text-primary)]">{stats.today_applied}</div>
+              <div className="text-[26px] font-semibold leading-none text-[var(--text-primary)]">{stats.today_applied}</div>
             </div>
-            <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
-              <div className="text-[12px] text-[var(--text-tertiary)]">待确认</div>
-              <div className="mt-2 text-[26px] font-semibold text-[var(--text-primary)]">{stats.pending_review_count}</div>
+            <div className="flex items-center justify-between rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
+              <div className="text-[12px] text-[var(--text-tertiary)]">剩余待确认</div>
+              <div className="text-[26px] font-semibold leading-none text-[var(--text-primary)]">{stats.pending_review_count}</div>
             </div>
-            <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
-              <div className="text-[12px] text-[var(--text-tertiary)]">累计投递</div>
-              <div className="mt-2 text-[26px] font-semibold text-[var(--text-primary)]">{stats.total_applied}</div>
+            <div className="flex items-center justify-between rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
+              <div className="text-[12px] text-[var(--text-tertiary)]">累计提交</div>
+              <div className="text-[26px] font-semibold leading-none text-[var(--text-primary)]">{stats.total_applied}</div>
             </div>
           </div>
 
-          <div className="rounded-3xl border border-[var(--border-default)] bg-[linear-gradient(135deg,rgba(0,229,204,0.1),rgba(255,255,255,0.02))] p-5">
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-              <div>
-                <div className="text-[15px] font-medium text-[var(--text-primary)]">开始前先确认任务设置</div>
-                <div className="mt-1 text-[13px] text-[var(--text-tertiary)]">
-                  岗位、城市和筛选条件在“系统配置”里统一维护；候选岗位会进入“待确认”页处理。
+          {stats.resumable_approved_count > 0 && (
+            <div className="rounded-3xl border border-[var(--border-default)] bg-[linear-gradient(135deg,rgba(0,229,204,0.1),rgba(255,255,255,0.02))] p-5">
+              <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                <div className="text-[14px] text-[var(--text-primary)]">
+                  检测到 {stats.resumable_approved_count} 条待继续处理的记录
                 </div>
+                <Link to="/history?status=approved" className="inline-flex items-center gap-2 whitespace-nowrap text-[13px] font-medium text-[var(--accent-primary)]">
+                  <span className="whitespace-nowrap">查看待处理记录</span>
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
               </div>
-              <Link to="/config" className="inline-flex items-center gap-2 whitespace-nowrap text-[13px] font-medium text-[var(--accent-primary)]">
-                <span className="whitespace-nowrap">打开系统配置</span>
-                <ArrowRight className="w-4 h-4" />
-              </Link>
+            </div>
+          )}
+
+          <div className="hidden lg:block space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[15px] font-medium text-[var(--text-primary)]">常用入口</h2>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-3">
+              {quickLinks.map(({ to, title, icon: Icon }) => (
+                <Link
+                  key={to}
+                  to={to}
+                  className="flex h-full min-h-[84px] items-center justify-between rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] px-4 py-3 transition-all hover:border-[rgba(0,229,204,0.24)] hover:bg-[var(--bg-surface)]"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--bg-surface)]">
+                      <Icon className="h-4 w-4 text-[var(--accent-primary)]" />
+                    </div>
+                    <div className="flex items-center">
+                      <div className="text-[14px] font-medium text-[var(--text-primary)]">{title}</div>
+                    </div>
+                  </div>
+                  <ArrowRight className="h-4 w-4 flex-shrink-0 text-[var(--text-quaternary)]" />
+                </Link>
+              ))}
             </div>
           </div>
         </div>
 
-        <div className="card space-y-4">
+        <div className="card space-y-4 max-xl:order-first">
           <div className="flex items-center justify-between">
             <h2 className="text-[15px] font-medium text-[var(--text-primary)]">任务操作</h2>
             <div className="text-[12px] text-[var(--text-tertiary)]">
-              默认参数：{taskConfig.city} / {selectedPreset?.name || `${keywordList.length} 个岗位关键词`}
+              {taskConfig.city} / {selectedPreset?.name || `${keywordList.length} 个关键词`}
             </div>
           </div>
 
           <div className="space-y-2">
-            <div className="text-[12px] text-[var(--text-tertiary)]">本轮投递岗位</div>
-            <select
-              className="select"
-              value={taskConfig.job_preset_id || ''}
-              onChange={(e) => {
-                const nextPreset = jobPresets.find((preset) => preset.id === e.target.value)
-                setTaskConfig((prev) => ({
-                  ...prev,
-                  job_preset_id: e.target.value,
-                  keywords: nextPreset?.keywords || prev.keywords,
-                }))
-              }}
-              disabled={stats.task_running || effectiveWaitingForLogin || jobPresets.length === 0}
-            >
-              {jobPresets.length === 0 ? (
-                <option value="">请先去系统配置添加岗位</option>
-              ) : (
-                jobPresets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.name}
-                  </option>
-                ))
-              )}
-            </select>
-            <div className="text-[12px] leading-5 text-[var(--text-tertiary)]">
-              {selectedPreset ? `本次只会搜索并投递“${selectedPreset.name}”，不会把其它岗位混在一起跑。` : '当前还没有可用岗位，请先到系统配置添加。'}
+            <div className="text-[12px] text-[var(--text-tertiary)]">本轮搜索方案</div>
+            {jobPresets.length ? <Choice label="本轮搜索方案" value={taskConfig.job_preset_id || ''}
+              options={jobPresets.map(p => ({value:p.id, label:p.name + ' · ' + p.city_name}))}
+              disabled={!canEditTaskConfig}
+              onChange={id => {
+                const next = jobPresets.find(p => p.id === id)
+                if (next) setTaskConfig(prev => ({ ...prev, job_preset_id:id, keywords:next.keywords, city:next.city_name }))
+              }} /> : <span className="text-sm text-slate-400">{defaults === 'loading' ? '正在读取方案…' : '尚未选择方案'}</span>}
+            {selectedPreset && isIdleLike && <p className="text-sm text-teal-200" role="status">
+              {needsReview ? '先搜索，审核通过后再提交' : taskConfig.dry_run ? '模拟运行' : '匹配后自动发送'}
+              {taskConfig.dry_run && ' · 模拟模式，不会实际发送'}
+            </p>}
+          </div>
+
+          <details className="text-sm text-[var(--text-secondary)]">
+            <summary className="cursor-pointer rounded-lg py-2 focus-visible:ring-2 focus-visible:ring-teal-300">
+              数据来源 · {taskConfig.platform === 'boss' ? '渠道 B' : '渠道 L'}
+            </summary>
+            <div className="flex gap-2">
+              {(import.meta.env.VITE_LIEPIN_ONLY === 'true' ? ['liepin'] : ['liepin', 'boss']).map((platform) => (
+                <button
+                  key={platform}
+                  onClick={() => setTaskConfig((prev) => ({ ...prev, platform: platform as TaskConfig['platform'] }))}
+                  aria-pressed={taskConfig.platform === platform}
+                  disabled={!canEditTaskConfig}
+                  className={clsx('flex-1 rounded-xl border px-4 py-3 text-[13px] font-medium transition-all')}
+                  style={
+                    taskConfig.platform === platform
+                      ? { background: 'var(--accent-primary)', color: 'var(--text-inverse)', borderColor: 'var(--accent-primary)' }
+                      : { background: 'var(--bg-base)', color: 'var(--text-secondary)', borderColor: 'var(--border-default)' }
+                  }
+                >
+                  {platform === 'liepin' ? '猎聘' : 'BOSS直聘'}
+                </button>
+              ))}
             </div>
-          </div>
 
-          <div className="flex gap-2">
-            {['liepin', 'boss'].map((platform) => (
-              <button
-                key={platform}
-                onClick={() => setTaskConfig((prev) => ({ ...prev, platform: platform as TaskConfig['platform'] }))}
-                disabled={stats.task_running || effectiveWaitingForLogin}
-                className={clsx('flex-1 rounded-xl border px-4 py-3 text-[13px] font-medium transition-all')}
-                style={
-                  taskConfig.platform === platform
-                    ? { background: 'var(--accent-primary)', color: 'var(--text-inverse)', borderColor: 'var(--accent-primary)' }
-                    : { background: 'var(--bg-base)', color: 'var(--text-secondary)', borderColor: 'var(--border-default)' }
-                }
-              >
-                {platform === 'liepin' ? '猎聘' : 'BOSS直聘'}
+            {import.meta.env.VITE_LIEPIN_ONLY !== 'true' && taskConfig.platform === 'boss' && isIdleLike && (
+              <button className="btn btn-secondary w-full" onClick={handleCheckBoss} disabled={bossChecking || starting}>
+                <ShieldCheck className={clsx('w-4 h-4', bossChecking && 'animate-pulse')} />
+                {bossChecking ? '正在检测 Chrome 登录态' : '仅检测 BOSS 登录态'}
               </button>
-            ))}
-          </div>
+            )}
+          </details>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <button className="btn btn-primary" onClick={handleStart} disabled={stats.task_running || effectiveWaitingForLogin || (!taskConfig.job_preset_id && jobPresets.length > 0)}>
-              <Play className="w-4 h-4" />
-              开始搜索任务
-            </button>
-            <button className="btn btn-secondary" onClick={handlePause} disabled={!stats.task_running || stats.task_paused}>
-              <Pause className="w-4 h-4" />
-              暂停
-            </button>
-            <button className="btn btn-secondary" onClick={handleResume} disabled={!stats.task_paused}>
-              <RotateCcw className="w-4 h-4" />
-              继续
-            </button>
-            <button className="btn btn-danger" onClick={handleStop} disabled={!stats.task_running && !stats.task_paused && !effectiveWaitingForLogin}>
-              <Square className="w-4 h-4" />
-              停止
-            </button>
-          </div>
+          {isIdleLike && import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' && (
+            <p className="text-sm text-[var(--text-secondary)]">
+              云端浏览器登录尚未开放，暂时无法启动任务。
+            </p>
+          )}
+
+          {isIdleLike && import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE !== 'true' && (
+            <div
+              className={clsx(
+                'grid gap-3',
+                canResumeInterruptedTask && canResumeApproved && 'sm:grid-cols-3',
+                ((canResumeInterruptedTask && !canResumeApproved) || (!canResumeInterruptedTask && canResumeApproved)) && 'sm:grid-cols-2',
+                !canResumeInterruptedTask && !canResumeApproved && 'sm:grid-cols-1',
+              )}
+            >
+              {canResumeInterruptedTask && (
+                <button className="btn btn-primary" onClick={() => ask({title:'恢复上次中断的任务？', detail:'会沿用上次的岗位和投递方式，真实投递可能发送消息或简历。', action:'确认恢复', accept:handleRestartInterruptedTask})}>
+                  <RotateCcw className="w-4 h-4" />
+                  恢复中断任务
+                </button>
+              )}
+              <button className="btn btn-primary" onClick={handleStart} disabled={!canStartFresh}>
+                <Play className="w-4 h-4" />
+                {starting ? '正在启动…' : '开始新任务'}
+              </button>
+              {canResumeApproved && (
+                <Link to="/history?status=approved" className="btn btn-secondary">
+                  选择待提交项（{stats.resumable_approved_count}）
+                </Link>
+              )}
+            </div>
+          )}
+
+          {isTaskActive && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <button className="btn btn-secondary" onClick={handlePause}>
+                <Pause className="w-4 h-4" />
+                暂停任务
+              </button>
+              <button className="btn btn-danger" onClick={handleStop}>
+                <Square className="w-4 h-4" />
+                停止任务
+              </button>
+            </div>
+          )}
+
+          {isTaskPaused && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <button className="btn btn-primary" onClick={handleResume}>
+                <RotateCcw className="w-4 h-4" />
+                继续当前任务
+              </button>
+              <button className="btn btn-danger" onClick={handleStop}>
+                <Square className="w-4 h-4" />
+                停止任务
+              </button>
+            </div>
+          )}
+
+          {effectiveWaitingForLogin && (
+            <div className="grid gap-3 sm:grid-cols-1">
+              <button className="btn btn-danger" onClick={handleStop} disabled={!canStopTask}>
+                <Square className="w-4 h-4" />
+                停止任务
+              </button>
+            </div>
+          )}
 
           {effectiveWaitingForLogin && (
             <div className="rounded-2xl border border-[rgba(255,184,0,0.18)] bg-[rgba(255,184,0,0.08)] p-4">
@@ -520,9 +628,7 @@ export default function Dashboard() {
                 <div className="space-y-3">
                   <div>
                     <div className="text-[14px] font-medium text-[var(--text-primary)]">需要你接管登录验证</div>
-                    <div className="mt-1 text-[13px] leading-6 text-[var(--text-secondary)]">
-                      浏览器里完成登录或验证码后，点击下面这个按钮，任务会从当前阶段继续。
-                    </div>
+                    <div className="mt-1 text-[13px] leading-6 text-[var(--text-secondary)]">登录后点击继续</div>
                   </div>
                   <button className="btn btn-primary" onClick={handleConfirmLogin}>
                     <LogIn className="w-4 h-4" />
@@ -532,27 +638,6 @@ export default function Dashboard() {
               </div>
             </div>
           )}
-
-          <div className="grid gap-3">
-            {quickLinks.map(({ to, title, description, icon: Icon }) => (
-              <Link
-                key={to}
-                to={to}
-                className="flex items-center justify-between rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] px-4 py-4 transition-all hover:border-[rgba(0,229,204,0.24)] hover:bg-[var(--bg-surface)]"
-              >
-                <div className="flex items-start gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--bg-surface)]">
-                    <Icon className="h-4 w-4 text-[var(--accent-primary)]" />
-                  </div>
-                  <div>
-                    <div className="text-[14px] font-medium text-[var(--text-primary)]">{title}</div>
-                    <div className="mt-1 text-[12px] leading-5 text-[var(--text-tertiary)]">{description}</div>
-                  </div>
-                </div>
-                <ArrowRight className="h-4 w-4 text-[var(--text-quaternary)]" />
-              </Link>
-            ))}
-          </div>
         </div>
       </div>
 
@@ -560,7 +645,6 @@ export default function Dashboard() {
         <div className="mb-4 flex items-center justify-between">
           <div>
             <h2 className="text-[15px] font-medium text-[var(--text-primary)]">实时日志</h2>
-            <p className="mt-1 text-[13px] text-[var(--text-tertiary)]">任务全程只保留一个主日志视图，避免你在多个区域来回找信息。</p>
           </div>
           <button onClick={clearLogs} className="text-[13px] text-[var(--text-tertiary)] transition-colors hover:text-[var(--text-primary)]">
             清空
@@ -572,7 +656,6 @@ export default function Dashboard() {
             <div className="empty-state">
               <AlertCircle className="empty-state-icon" />
               <p className="empty-state-title">暂无日志</p>
-              <p className="empty-state-desc">启动任务后，这里会显示搜索、登录、投递和异常处理过程</p>
             </div>
           ) : (
             logs.map((log, index) => (

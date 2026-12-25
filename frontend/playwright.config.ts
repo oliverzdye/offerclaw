@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test'
 
 const frontendPort = 4173
-const backendPort = 8000
+const backendPort = 18473
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -14,28 +14,29 @@ export default defineConfig({
     baseURL: `http://127.0.0.1:${frontendPort}`,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
-    video: 'retain-on-failure',
+    video: 'off',
   },
   webServer: [
     {
-      command: `python3 -m uvicorn backend.api:app --host 127.0.0.1 --port ${backendPort}`,
-      url: `http://127.0.0.1:${backendPort}/api/stats`,
+      command: `python3 tests/test_server.py ${backendPort}`,
+      url: `http://127.0.0.1:${backendPort}/api/auth/me`,
       cwd: '..',
       timeout: 120000,
-      reuseExistingServer: true,
+      reuseExistingServer: false,
     },
     {
+      env: { DAYFOLD_TEST_PORT: String(backendPort) },
       command: `npm run dev -- --host 127.0.0.1 --port ${frontendPort} --strictPort`,
       url: `http://127.0.0.1:${frontendPort}/dashboard`,
       cwd: '.',
       timeout: 120000,
-      reuseExistingServer: true,
+      reuseExistingServer: false,
     },
   ],
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      use: { ...devices['Desktop Chrome'], channel: 'chrome' },
     },
   ],
 })

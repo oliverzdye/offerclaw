@@ -45,6 +45,6 @@
     "salary_min_k": 30
   },
   "documents": {
-    "resume_path": "auto_job_find/resume/你的简历.pdf"
+    "resume_path": "workspace/resume/你的简历.pdf"
   }
 }

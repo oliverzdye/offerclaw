@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useDeliveryConfirm } from './Confirm'
+import { useStats } from '../contexts/StatsContext'
+import { useEffect, useMemo, useState, useRef } from 'react'
 import { CheckCircle2, XCircle, RefreshCw, ExternalLink, ChevronLeft, ChevronRight, AlertCircle, Loader2 } from 'lucide-react'
 import { ReviewRecord } from '../types'
 
@@ -7,6 +9,10 @@ interface ReviewQueuePanelProps {
 }
 
 export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelProps) {
+  const { dialog, confirmDelivery, checking } = useDeliveryConfirm()
+  const { refreshStats } = useStats()
+  const fetchId = useRef(0)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [records, setRecords] = useState<ReviewRecord[]>([])
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [loading, setLoading] = useState(true)
@@ -40,11 +46,16 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
     }
   }
 
+  const formatScore = (score: number | null | undefined) => {
+    if (score === null || score === undefined || Number.isNaN(Number(score))) return '-'
+    return Number(score).toFixed(1)
+  }
+
   const fetchPending = async (silent = false) => {
+    const request = ++fetchId.current
     if (!silent) setLoading(true)
-    setError('')
     try {
-      const res = await fetch('/api/review/pending')
+      const res = await fetch(import.meta.env.BASE_URL + 'api/review/pending')
       const raw = await res.text()
       const data = parseJsonSafe(raw)
       if (!res.ok) {
@@ -55,6 +66,8 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
         throw new Error('后端响应为空，请确认后端服务已启动')
       }
       const rows = ((data.records as ReviewRecord[]) || []) as ReviewRecord[]
+      if (request !== fetchId.current) return
+      setLoadFailed(false)
       setRecords(rows)
       setSelectedIds((prev) => prev.filter((id) => rows.some((r) => r.id === id)))
       setPage((prev) => {
@@ -63,9 +76,9 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
       })
       onPendingChange?.(rows.length)
     } catch (e) {
-      setError(`加载失败: ${(e as Error).message}`)
+      if (request === fetchId.current) setLoadFailed(true)
     } finally {
-      if (!silent) setLoading(false)
+      if (request === fetchId.current) setLoading(false)
     }
   }
 
@@ -99,7 +112,7 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
     )
   }
 
-  const submitDecision = async (decision: 'approved' | 'rejected', ids?: number[]) => {
+  const submitDecision = async (decision: 'approved' | 'rejected', ids?: number[], dry_run?: boolean) => {
     const targetIds = ids && ids.length > 0 ? ids : selectedIds
     if (targetIds.length === 0) {
       setError('请先选择至少 1 条记录')
@@ -110,12 +123,12 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
     setError('')
     setMessage('')
     try {
-      const res = await fetch('/api/review/decision', {
+      const res = await fetch(import.meta.env.BASE_URL + 'api/review/decision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           decision,
-          record_ids: targetIds,
+          record_ids: targetIds, dry_run,
         }),
       })
       const raw = await res.text()
@@ -136,29 +149,29 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
       }
       const updated = String(data.updated ?? 0)
       if (decision === 'approved') {
-        const autoStarted = data.auto_apply_started === true
-        const tail = autoStarted ? '，系统已自动启动投递流程' : ''
-        setMessage(`已通过 ${updated} 条${tail}`)
+        setMessage(String(data.message || `已通过 ${updated} 条`))
       } else {
         setMessage(`已忽略 ${updated} 条`)
       }
-      if (!ids) setSelectedIds([])
-      await fetchPending(false)
+      setSelectedIds(prev => prev.filter(id => !targetIds.includes(id)))
+      await Promise.all([fetchPending(false), refreshStats()])
     } catch (e) {
-      setError(`提交失败: ${(e as Error).message}`)
+      setError("提交未完成，请刷新列表确认状态后再试")
     } finally {
       setSubmitting(false)
     }
   }
 
+  const approve = (ids: number[]) => confirmDelivery(ids, (selected, dry) => submitDecision('approved', selected, dry), setError)
+
   const panel = (
     <div className="card space-y-4">
+      {dialog}
+      {import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' && <p className="text-sm text-slate-300">此处仅支持查看，请在本地工作台处理记录。</p>}
+      {loadFailed && <p role="alert" className="text-sm text-rose-300">待确认列表加载失败，请刷新后重试。</p>}
       <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
         <div>
           <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">待确认列表</h3>
-          <p className="mt-1 text-[13px] text-[var(--text-tertiary)]">
-            先完成人工筛选，通过后系统会自动续跑投递，不需要再次回工作台手动启动。
-          </p>
         </div>
         <button
           className="btn btn-secondary btn-sm self-start"
@@ -177,7 +190,7 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
           </div>
           <div>
             <p className="text-[12px]" style={{ color: 'var(--text-tertiary)' }}>待确认</p>
-            <p className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>岗位数量</p>
+            <p className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>当前数量</p>
           </div>
         </div>
         
@@ -189,17 +202,8 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
           </div>
           <div>
             <p className="text-[12px]" style={{ color: 'var(--text-tertiary)' }}>已勾选</p>
-            <p className="text-[13px] font-medium" style={{ color: 'var(--accent-primary)' }}>待处理</p>
+            <p className="text-[13px] font-medium" style={{ color: 'var(--accent-primary)' }}>当前选择</p>
           </div>
-        </div>
-        
-        <div className="hidden h-8 w-px lg:block" style={{ background: 'var(--border-default)' }} />
-        
-        <div className="flex flex-1 items-start gap-2 lg:items-center">
-          <AlertCircle className="w-4 h-4 flex-shrink-0" style={{ color: records.length > 0 ? 'var(--accent-primary)' : 'var(--text-tertiary)' }} />
-          <p className="text-[13px] leading-6" style={{ color: 'var(--text-secondary)' }}>
-            {records.length > 0 ? '当前批次还在等待你的判断，处理完后系统会自动切到投递阶段' : '当前没有待确认岗位，可以回工作台继续发起新一轮搜索'}
-          </p>
         </div>
       </div>
 
@@ -217,19 +221,19 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
       )}
 
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <button
             className="btn btn-success btn-sm"
-            onClick={() => submitDecision('approved')}
-            disabled={submitting || selectedIds.length === 0}
+            onClick={() => approve(selectedIds)}
+            disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || loadFailed || checking || submitting || selectedIds.length === 0}
           >
             {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-            批量通过
+            通过并投递
           </button>
           <button
             className="btn btn-danger btn-sm"
             onClick={() => submitDecision('rejected')}
-            disabled={submitting || selectedIds.length === 0}
+            disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || loadFailed || checking || submitting || selectedIds.length === 0}
           >
             <XCircle className="w-3.5 h-3.5" />
             批量忽略
@@ -251,22 +255,21 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
           <Loader2 className="w-8 h-8 animate-spin text-[var(--accent-primary)]" />
           <p className="mt-3 text-[13px] text-[var(--text-tertiary)]">加载中...</p>
         </div>
-      ) : records.length === 0 ? (
+      ) : loadFailed ? null : records.length === 0 ? (
         <div className="empty-state">
           <CheckCircle2 className="empty-state-icon" />
           <p className="empty-state-title">暂无待确认</p>
-          <p className="empty-state-desc">所有候选岗位已处理完毕</p>
         </div>
       ) : (
         <>
           <div className="overflow-x-auto rounded-lg" style={{ border: '1px solid var(--border-default)' }}>
-            <table className="table">
+            <table className="table records-table">
               <thead>
                 <tr>
                   <th className="w-10">
                     <input
                       type="checkbox"
-                      checked={allChecked}
+                      aria-label="选择本页" checked={allChecked}
                       onChange={toggleCurrentPage}
                       className="checkbox"
                     />
@@ -285,7 +288,7 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
                     <td>
                       <input
                         type="checkbox"
-                        checked={selectedIds.includes(record.id)}
+                        aria-label={`选择 ${record.job_title}`} checked={selectedIds.includes(record.id)}
                         onChange={() => toggleOne(record.id)}
                         className="checkbox"
                       />
@@ -298,7 +301,7 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
                     </td>
                     <td className="text-[var(--text-secondary)]">{record.company}</td>
                     <td className="text-[var(--text-secondary)]">{record.salary || '-'}</td>
-                    <td className="text-[var(--text-secondary)]">{record.score ?? '-'}</td>
+                    <td className="text-[var(--text-secondary)]">{formatScore(record.score)}</td>
                     <td>
                       {record.job_url ? (
                         <a
@@ -316,14 +319,14 @@ export default function ReviewQueuePanel({ onPendingChange }: ReviewQueuePanelPr
                       <div className="flex items-center gap-1">
                         <button
                           className="btn btn-success btn-sm !px-2 !py-1"
-                          disabled={submitting}
-                          onClick={() => submitDecision('approved', [record.id])}
+                          disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || loadFailed || checking || submitting}
+                          onClick={() => approve([record.id])}
                         >
-                          通过
+                          投递
                         </button>
                         <button
                           className="btn btn-danger btn-sm !px-2 !py-1"
-                          disabled={submitting}
+                          disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || loadFailed || checking || submitting}
                           onClick={() => submitDecision('rejected', [record.id])}
                         >
                           忽略

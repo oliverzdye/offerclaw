@@ -17,7 +17,7 @@ export default function AnalyticsDashboard() {
 
   const fetchDailyChart = async () => {
     try {
-      const res = await fetch('/api/charts/daily?days=7')
+      const res = await fetch(import.meta.env.BASE_URL + 'api/charts/daily?days=7')
       const data = await res.json()
       setDailyData(data)
     } catch (error) {
@@ -27,7 +27,7 @@ export default function AnalyticsDashboard() {
 
   const fetchFailedSamples = async () => {
     try {
-      const res = await fetch('/api/records?page=1&page_size=5&status=failed')
+      const res = await fetch(import.meta.env.BASE_URL + 'api/records?page=1&page_size=5&status=failed')
       const data: PaginatedResponse<ApplyRecord> = await res.json()
       setFailedSamples(data.records || [])
     } catch (error) {

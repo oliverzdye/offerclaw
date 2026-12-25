@@ -29,6 +29,10 @@ class ApplyAIAssistant:
         self.api_key = self.ai_config.get("api_key") or os.getenv("OPENAI_API_KEY")
         self.profile = self._load_profile(self.ai_config.get("profile_path"))
         self.client = self._build_client()
+        self._usage = {"model_calls": 0, "input_tokens": 0, "output_tokens": 0}
+
+    def usage_totals(self) -> Dict[str, int]:
+        return dict(self._usage)
 
     def _build_client(self):
         if not self.enabled:
@@ -172,6 +176,7 @@ class ApplyAIAssistant:
         )
 
         try:
+            self._usage["model_calls"] += 1
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -180,6 +185,9 @@ class ApplyAIAssistant:
                 ],
                 temperature=self.temperature,
             )
+            usage = getattr(response, "usage", None)
+            self._usage["input_tokens"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+            self._usage["output_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
             content = response.choices[0].message.content if response.choices else ""
             message = self._sanitize_message(content or "")
             if not message:

@@ -1,0 +1,51 @@
+x-app: &app
+  image: dayfold:local
+  build: .
+  restart: unless-stopped
+
+services:
+  gateway:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set the public domain}
+      FRIEND_1_EMAIL: ${FRIEND_1_EMAIL:?Set the first email}
+      FRIEND_1_PASSWORD_HASH: ${FRIEND_1_PASSWORD_HASH:?Set the first password hash}
+      FRIEND_2_EMAIL: ${FRIEND_2_EMAIL:?Set the second email}
+      FRIEND_2_PASSWORD_HASH: ${FRIEND_2_PASSWORD_HASH:?Set the second password hash}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - gateway-certs:/data
+    networks:
+      - friend1
+      - friend2
+
+  friend1:
+    <<: *app
+    volumes:
+      - friend1-data:/app/data
+      - friend1-config:/app/config
+    networks:
+      - friend1
+
+  friend2:
+    <<: *app
+    volumes:
+      - friend2-data:/app/data
+      - friend2-config:/app/config
+    networks:
+      - friend2
+
+networks:
+  friend1:
+  friend2:
+
+volumes:
+  gateway-certs:
+  friend1-data:
+  friend1-config:
+  friend2-data:
+  friend2-config:

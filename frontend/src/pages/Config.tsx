@@ -1,3 +1,5 @@
+import { Link, useSearchParams } from 'react-router-dom'
+import { useConfirm } from '../components/Confirm'
 import { useState, useEffect, useRef } from 'react'
 import {
   Save,
@@ -27,6 +29,7 @@ interface AppConfig {
       id: string
       name: string
       keywords: string
+      city_name: string
     }[]
   }
   filter: {
@@ -71,16 +74,27 @@ interface AppConfig {
 }
 
 export default function Config() {
+  const [params] = useSearchParams()
+  const { ask, dialog } = useConfirm()
+  const [loadError, setLoadError] = useState(false)
+  const [savedJobs, setSavedJobs] = useState(false)
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [activeTab, setActiveTab] = useState<'search' | 'filter' | 'apply'>('search')
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [messageTone, setMessageTone] = useState<'success' | 'error'>('success')
   const [uploadingResume, setUploadingResume] = useState(false)
+  const [presetAutosaving, setPresetAutosaving] = useState(false)
+  const [showAddPresetForm, setShowAddPresetForm] = useState(params.get('add') === '1')
   const [jobDraftName, setJobDraftName] = useState('')
   const [jobDraftKeywords, setJobDraftKeywords] = useState('')
+  const [jobDraftCity, setJobDraftCity] = useState('北京')
   const [draggingPresetId, setDraggingPresetId] = useState<string | null>(null)
   const resumeInputRef = useRef<HTMLInputElement>(null)
+  const writes = useRef(Promise.resolve())
+  const savingVersion = useRef(0)
+  const saveImmediately = useRef(false)
+  const lastSavedPresetSignatureRef = useRef('')
 
   useEffect(() => {
     fetchConfig()
@@ -122,13 +136,111 @@ export default function Config() {
   const createPresetId = () => `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 
   const normalizePresetKeywords = (raw: string) => parseKeywordList(raw).join('\n')
+  const canAddJobPreset = Boolean(jobDraftName.trim() || jobDraftKeywords.trim())
+  const serializePresetState = (cfg: AppConfig) =>
+    JSON.stringify({
+      job_presets: cfg.search.job_presets || [],
+      default_job_preset_id: cfg.search.default_job_preset_id || '',
+    })
+
+  const buildNormalizedConfig = (sourceConfig: AppConfig): AppConfig => {
+    const normalizedJobPresets = (sourceConfig.search.job_presets || [])
+      .map((preset) => ({
+        id: String(preset.id || createPresetId()),
+        name: String(preset.name || '').trim(),
+        keywords: normalizePresetKeywords(String(preset.keywords || '')),
+        city_name: String(preset.city_name || sourceConfig.search.city_name || '北京').trim() || '北京',
+      }))
+      .filter((preset) => preset.name && preset.keywords)
+    const normalizedDefaultPresetId =
+      normalizedJobPresets.find((preset) => preset.id === sourceConfig.search.default_job_preset_id)?.id ||
+      normalizedJobPresets[0]?.id ||
+      ''
+
+    const normalizedConfig: AppConfig = {
+      ...sourceConfig,
+      search: {
+        ...sourceConfig.search,
+        job_presets: normalizedJobPresets,
+        default_job_preset_id: normalizedDefaultPresetId,
+        keywords: normalizedJobPresets.find((preset) => preset.id === normalizedDefaultPresetId)?.keywords || '',
+        city_name: normalizedJobPresets.find((preset) => preset.id === normalizedDefaultPresetId)?.city_name || sourceConfig.search.city_name || '北京',
+        city: normalizedJobPresets.find((preset) => preset.id === normalizedDefaultPresetId)?.city_name || sourceConfig.search.city_name || '北京',
+      },
+      filter: {
+        ...sourceConfig.filter,
+        salary_range: {
+          min: normalizeInt(sourceConfig.filter.salary_range.min, 0, 0),
+          max: normalizeInt(sourceConfig.filter.salary_range.max, 0, 0),
+        },
+        experience: {
+          min: normalizeInt(sourceConfig.filter.experience.min, 0, 0),
+          max: normalizeInt(sourceConfig.filter.experience.max, 0, 0),
+        },
+      },
+      apply: {
+        ...sourceConfig.apply,
+        daily_limit: normalizeInt(sourceConfig.apply.daily_limit, 0, 0),
+        min_score: normalizeInt(sourceConfig.apply.min_score, 55, 0, 100),
+        delay_between: {
+          min: normalizeInt(sourceConfig.apply.delay_between.min, 30, 0),
+          max: normalizeInt(sourceConfig.apply.delay_between.max, 60, 0),
+        },
+        ai: {
+          ...sourceConfig.apply.ai,
+          max_message_length: normalizeInt(sourceConfig.apply.ai.max_message_length, 180, 1),
+        },
+      },
+    }
+
+    if (normalizedConfig.apply.delay_between.max < normalizedConfig.apply.delay_between.min) {
+      normalizedConfig.apply.delay_between.max = normalizedConfig.apply.delay_between.min
+    }
+
+    return normalizedConfig
+  }
+
+  const save = (snapshot: AppConfig, jobsOnly: boolean) => {
+    const normalized = buildNormalizedConfig(snapshot)
+    const signature = serializePresetState(normalized)
+    const version = ++savingVersion.current
+    if (jobsOnly) setPresetAutosaving(true)
+    else setSaving(true)
+    // Serialize writes. A slow response must never replace newer edits.
+    writes.current = writes.current.then(async () => {
+      try {
+        const response = await fetch(import.meta.env.BASE_URL + (jobsOnly ? 'api/config/jobs' : 'api/config'), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: jobsOnly ? signature : JSON.stringify({ config: normalized }),
+          keepalive: jobsOnly,
+        })
+        if (!response.ok || !(await response.json()).success) throw new Error()
+        lastSavedPresetSignatureRef.current = signature
+        if (version === savingVersion.current) {
+          if (!jobsOnly) setConfig(current => current === snapshot ? normalized : current)
+          setSavedJobs(normalized.search.job_presets.length > 0)
+          showMessage(jobsOnly ? '岗位已保存' : '配置已更新', 'success')
+        }
+      } catch {
+        if (version === savingVersion.current) showMessage('保存失败，请检查网络后点击保存配置重试', 'error')
+      } finally {
+        if (version === savingVersion.current) {
+          setPresetAutosaving(false)
+          setSaving(false)
+        }
+      }
+    })
+  }
+
+  const validJobs = (cfg: AppConfig) => cfg.search.job_presets.every(p => p.name.trim() && normalizePresetKeywords(p.keywords) && p.city_name.trim())
 
   const updateJobPresets = (
     updater: (presets: AppConfig['search']['job_presets']) => AppConfig['search']['job_presets']
   ) => {
     if (!config) return
     const nextPresets = updater(config.search.job_presets || [])
-    const safePresets = nextPresets.filter((preset) => preset.name.trim() || preset.keywords.trim())
+    const safePresets = nextPresets
     const defaultPresetId =
       safePresets.find((preset) => preset.id === config.search.default_job_preset_id)?.id ||
       safePresets[0]?.id ||
@@ -140,25 +252,39 @@ export default function Config() {
         job_presets: safePresets,
         default_job_preset_id: defaultPresetId,
         keywords: safePresets.find((preset) => preset.id === defaultPresetId)?.keywords || '',
+        city_name: safePresets.find((preset) => preset.id === defaultPresetId)?.city_name || config.search.city_name || '北京',
+        city: safePresets.find((preset) => preset.id === defaultPresetId)?.city_name || config.search.city_name || '北京',
       },
     })
   }
 
   const addJobPreset = () => {
     if (!config) return
-    const normalizedKeywords = normalizePresetKeywords(jobDraftKeywords)
     const normalizedName = jobDraftName.trim() || parseKeywordList(jobDraftKeywords)[0] || ''
+    const normalizedKeywords = normalizePresetKeywords(jobDraftKeywords.trim() || normalizedName)
+    const normalizedCity = jobDraftCity.trim() || '北京'
     if (!normalizedName || !normalizedKeywords) return
+    saveImmediately.current = true
     updateJobPresets((presets) => [
       ...presets,
       {
         id: createPresetId(),
         name: normalizedName,
         keywords: normalizedKeywords,
+        city_name: normalizedCity,
       },
     ])
     setJobDraftName('')
     setJobDraftKeywords('')
+    setJobDraftCity('北京')
+    setShowAddPresetForm(false)
+  }
+
+  const resetJobDraft = () => {
+    setJobDraftName('')
+    setJobDraftKeywords('')
+    setJobDraftCity('北京')
+    setShowAddPresetForm(false)
   }
 
   const updateJobPreset = (presetId: string, patch: Partial<AppConfig['search']['job_presets'][number]>) => {
@@ -175,6 +301,7 @@ export default function Config() {
   }
 
   const removeJobPreset = (presetId: string) => {
+    saveImmediately.current = true
     updateJobPresets((presets) => presets.filter((preset) => preset.id !== presetId))
   }
 
@@ -196,8 +323,9 @@ export default function Config() {
   }
 
   const fetchConfig = async () => {
+    setLoadError(false)
     try {
-      const res = await fetch('/api/config')
+      const res = await fetch(import.meta.env.BASE_URL + 'api/config')
       const raw = await res.text()
       const data = parseJsonSafe(raw)
       if (!res.ok || !data) {
@@ -205,86 +333,30 @@ export default function Config() {
       }
       const cfg = data as unknown as AppConfig
       cfg.apply.resume_file = String((cfg.apply as { resume_file?: string }).resume_file || '')
-      cfg.search.job_presets = Array.isArray(cfg.search.job_presets) ? cfg.search.job_presets : []
+      cfg.search.job_presets = Array.isArray(cfg.search.job_presets)
+        ? cfg.search.job_presets.map((preset) => ({
+            ...preset,
+            city_name: String(preset.city_name || cfg.search.city_name || '北京').trim() || '北京',
+          }))
+        : []
       cfg.search.default_job_preset_id = String(cfg.search.default_job_preset_id || '')
+      lastSavedPresetSignatureRef.current = serializePresetState(cfg)
       setConfig(cfg)
     } catch (error) {
       console.error('Failed to fetch config:', error)
-      showMessage(`加载配置失败: ${(error as Error).message}`, 'error')
+      setLoadError(true)
     }
   }
 
   const saveConfigToServer = async () => {
     if (!config) return
-    setSaving(true)
-    try {
-      const normalizedJobPresets = (config.search.job_presets || [])
-        .map((preset) => ({
-          id: String(preset.id || createPresetId()),
-          name: String(preset.name || '').trim(),
-          keywords: normalizePresetKeywords(String(preset.keywords || '')),
-        }))
-        .filter((preset) => preset.name && preset.keywords)
-      const normalizedDefaultPresetId =
-        normalizedJobPresets.find((preset) => preset.id === config.search.default_job_preset_id)?.id ||
-        normalizedJobPresets[0]?.id ||
-        ''
-      const normalizedConfig: AppConfig = {
-        ...config,
-        search: {
-          ...config.search,
-          job_presets: normalizedJobPresets,
-          default_job_preset_id: normalizedDefaultPresetId,
-          keywords: normalizedJobPresets.find((preset) => preset.id === normalizedDefaultPresetId)?.keywords || '',
-        },
-        filter: {
-          ...config.filter,
-          salary_range: {
-            min: normalizeInt(config.filter.salary_range.min, 0, 0),
-            max: normalizeInt(config.filter.salary_range.max, 0, 0),
-          },
-          experience: {
-            min: normalizeInt(config.filter.experience.min, 0, 0),
-            max: normalizeInt(config.filter.experience.max, 0, 0),
-          },
-        },
-        apply: {
-          ...config.apply,
-          daily_limit: normalizeInt(config.apply.daily_limit, 0, 0),
-          min_score: normalizeInt(config.apply.min_score, 55, 0, 100),
-          delay_between: {
-            min: normalizeInt(config.apply.delay_between.min, 30, 0),
-            max: normalizeInt(config.apply.delay_between.max, 60, 0),
-          },
-          ai: {
-            ...config.apply.ai,
-            max_message_length: normalizeInt(config.apply.ai.max_message_length, 180, 1),
-          },
-        },
-      }
-      if (normalizedConfig.apply.delay_between.max < normalizedConfig.apply.delay_between.min) {
-        normalizedConfig.apply.delay_between.max = normalizedConfig.apply.delay_between.min
-      }
-
-      const res = await fetch('/api/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config: normalizedConfig }),
-      })
-      const raw = await res.text()
-      const data = parseJsonSafe(raw)
-      if (!res.ok || !data || data.success !== true) {
-        throw new Error((data?.detail as string) || (data?.message as string) || `保存失败 (${res.status})`)
-      }
-      setConfig(normalizedConfig)
-      showMessage(String(data.message || '配置已保存'), 'success')
-      await fetchConfig()
-    } catch (error) {
-      console.error('Failed to save config:', error)
-      showMessage(`保存失败: ${(error as Error).message}`, 'error')
-    } finally {
-      setSaving(false)
+    if (!validJobs(config)) return showMessage('请补全岗位名称、关键词和城市', 'error')
+    if (showAddPresetForm && canAddJobPreset) return showMessage('请先确认添加或取消当前岗位', 'error')
+    const { salary_range, experience } = config.filter
+    if ([salary_range, experience].some(pair => pair.max > 0 && pair.min > pair.max)) {
+      return showMessage('请检查筛选规则，下限不能高于上限', 'error')
     }
+    save(config, false)
   }
 
   const uploadResume = async (file: File) => {
@@ -293,7 +365,7 @@ export default function Config() {
     try {
       const formData = new FormData()
       formData.append('file', file)
-      const res = await fetch('/api/resume/upload', {
+      const res = await fetch(import.meta.env.BASE_URL + 'api/resume/upload', {
         method: 'POST',
         body: formData,
       })
@@ -303,11 +375,11 @@ export default function Config() {
         const detail = (data?.detail as string) || (data?.message as string) || `上传失败 (${res.status})`
         throw new Error(detail)
       }
-      await fetchConfig()
+      setConfig(prev => prev && ({...prev, apply: {...prev.apply, resume_file: String(data.resume_file)}}))
       showMessage(`简历上传成功：${String(data?.filename || file.name)}`, 'success')
     } catch (error) {
       console.error('Failed to upload resume:', error)
-      showMessage(`简历上传失败: ${(error as Error).message}`, 'error')
+      showMessage('上传失败，请选择 10 MB 内的 PDF 或 Word 文件重试', 'error')
     } finally {
       setUploadingResume(false)
       if (resumeInputRef.current) resumeInputRef.current.value = ''
@@ -320,6 +392,48 @@ export default function Config() {
     { id: 'apply', label: '投递配置', icon: Bot },
   ]
 
+  useEffect(() => {
+    if (!config) return
+    if (!validJobs(config)) {
+      setPresetAutosaving(false)
+      setSavedJobs(false)
+      return
+    }
+    const signature = serializePresetState(config)
+    if (signature === lastSavedPresetSignatureRef.current && !presetAutosaving) return
+    setSavedJobs(false)
+    if (saveImmediately.current) {
+      saveImmediately.current = false
+      save(config, true)
+      return
+    }
+    setPresetAutosaving(true)
+    let pending = true
+    const flush = () => {
+      if (!pending) return
+      pending = false
+      save(config, true)
+    }
+    const timer = window.setTimeout(flush, 500)
+    const beforeNavigate = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('a[href]')) flush()
+    }
+    document.addEventListener('click', beforeNavigate, true)
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('popstate', flush)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('click', beforeNavigate, true)
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('popstate', flush)
+    }
+  }, [config?.search])
+
+  if (loadError) return <div role="alert" className="card text-center">
+    <p className="mb-4">配置加载失败，请检查网络后重试。</p>
+    <button className="btn btn-secondary" onClick={fetchConfig}>重新加载</button>
+  </div>
+
   if (!config) {
     return (
       <div className="flex h-64 items-center justify-center">
@@ -329,15 +443,21 @@ export default function Config() {
   }
 
   const jobPresets = config.search.job_presets || []
+  const jobDraftHint = canAddJobPreset
+    ? (jobDraftName.trim() && !jobDraftKeywords.trim()
+      ? '搜索关键词留空时，会自动使用职位名称'
+      : '多个关键词可用英文逗号、中文逗号、分号或换行分隔；城市跟岗位一起保存')
+    : '请先填写职位名称或搜索关键词'
 
   return (
     <div className="space-y-6 animate-fade-in">
-      <div className="flex items-center justify-between">
+      {dialog}
+      {savedJobs && !presetAutosaving && activeTab === 'search' && <Link to="/dashboard" className="btn btn-secondary w-full">岗位已保存，返回工作台</Link>}
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-[22px] font-semibold text-[var(--text-primary)]" style={{ fontFamily: 'var(--font-display)' }}>
             系统配置
           </h1>
-          <p className="text-[13px] text-[var(--text-tertiary)] mt-0.5">管理搜索、筛选和投递参数</p>
         </div>
         <div className="flex items-center gap-3">
           {message && (
@@ -353,7 +473,7 @@ export default function Config() {
               {message}
             </div>
           )}
-          <button onClick={saveConfigToServer} disabled={saving} className="btn btn-primary">
+          <button onClick={saveConfigToServer} disabled={saving || uploadingResume} className="btn btn-primary">
             {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
             保存配置
           </button>
@@ -366,13 +486,13 @@ export default function Config() {
             key={tab.id}
             onClick={() => setActiveTab(tab.id as typeof activeTab)}
             className={clsx(
-              'flex items-center gap-2 px-4 py-2.5 rounded-md text-[14px] font-medium transition-all flex-1 justify-center',
+              'flex items-center gap-1 px-1 sm:px-4 py-2.5 rounded-md text-[14px] font-medium transition-all flex-1 justify-center',
               activeTab === tab.id
                 ? 'bg-[var(--accent-primary)] text-[var(--text-inverse)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-secondary)]'
             )}
           >
-            <tab.icon className="w-4 h-4" />
+            <tab.icon className="hidden sm:block w-4 h-4" />
             {tab.label}
           </button>
         ))}
@@ -386,7 +506,6 @@ export default function Config() {
             </div>
             <div>
               <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">搜索设置</h2>
-              <p className="text-[12px] text-[var(--text-tertiary)]">配置职位搜索关键词和城市</p>
             </div>
           </div>
 
@@ -395,54 +514,87 @@ export default function Config() {
               <label className="label">岗位列表</label>
               <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-base)] p-4">
                 <div className="flex flex-col gap-3">
-                  <div className="grid gap-3 lg:grid-cols-[0.8fr_1.2fr_auto]">
-                    <div>
-                      <input
-                        type="text"
-                        className="input"
-                        value={jobDraftName}
-                        placeholder="岗位名称，例如 AI产品总监"
-                        onChange={(e) => setJobDraftName(e.target.value)}
-                      />
-                    </div>
-                    <div className="relative">
-                      <input
-                        type="text"
-                        className="input pr-24"
-                        value={jobDraftKeywords}
-                        placeholder="搜索词，例如 AI产品总监，或多关键词"
-                        onChange={(e) => setJobDraftKeywords(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
-                            e.preventDefault()
-                            addJobPreset()
-                          }
-                        }}
-                      />
-                      <div className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-[11px] text-[var(--text-tertiary)]">
-                        回车添加
-                      </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="badge badge-info">{jobPresets.length} 个岗位配置</span>
+                      <span className={clsx('text-[12px]', presetAutosaving ? 'text-[var(--accent-warning)]' : 'text-[var(--text-tertiary)]')}>
+                        {!validJobs(config) ? '补全名称、关键词和城市后自动保存' : presetAutosaving ? '岗位保存中…' : '岗位修改后自动保存'}
+                      </span>
                     </div>
                     <button
                       type="button"
                       className="btn btn-primary shrink-0"
-                      onClick={addJobPreset}
-                      disabled={!jobDraftKeywords.trim()}
+                      onClick={() => {
+                        setJobDraftCity(config.search.city_name || '北京')
+                        setShowAddPresetForm(true)
+                      }}
+                      disabled={showAddPresetForm}
                     >
                       <Plus className="h-4 w-4" />
-                      添加岗位
+                      添加职位
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="badge badge-info">{jobPresets.length} 个岗位配置</span>
-                    <span className="text-[12px] text-[var(--text-tertiary)]">拖动卡片可调整显示顺序；工作台会让你单独选择其中一个岗位启动</span>
-                  </div>
+                  {showAddPresetForm && (
+                    <div className="rounded-2xl border border-[rgba(0,229,204,0.2)] bg-[rgba(0,229,204,0.05)] p-4">
+                      <div className="grid gap-4 lg:grid-cols-3">
+                        <div>
+                          <label className="label">职位名称</label>
+                          <input
+                            type="text"
+                            className="input"
+                            autoFocus aria-label="职位名称" value={jobDraftName}
+                            placeholder="例如：AI产品总监"
+                            onChange={(e) => setJobDraftName(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="label">搜索关键词</label>
+                          <textarea
+                            className="input min-h-[92px]"
+                            aria-label="搜索关键词" value={jobDraftKeywords}
+                            placeholder={'例如：AI产品总监，AI产品负责人\n多个关键词可用逗号、中文逗号、分号或换行分隔'}
+                            onChange={(e) => setJobDraftKeywords(e.target.value)}
+                          />
+                        </div>
+                        <div>
+                          <label className="label">城市</label>
+                          <input
+                            type="text"
+                            className="input"
+                            aria-label="城市" value={jobDraftCity}
+                            placeholder="例如：北京"
+                            onChange={(e) => setJobDraftCity(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="mt-3 text-[12px] text-[var(--text-tertiary)]">{jobDraftHint}</div>
+
+                      <div className="mt-4 flex flex-wrap justify-end gap-2">
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={resetJobDraft}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={addJobPreset}
+                          disabled={!canAddJobPreset || saving}
+                        >
+                          确认添加
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="min-h-[72px] rounded-2xl border border-dashed border-[var(--border-default)] bg-[rgba(255,255,255,0.01)] p-3">
                     {jobPresets.length === 0 ? (
                       <div className="flex h-full min-h-[48px] items-center justify-center text-[12px] text-[var(--text-tertiary)]">
-                        还没有添加岗位配置，先添加一个岗位名称和对应搜索词
+                        还没有添加职位
                       </div>
                     ) : (
                       <div className="space-y-3">
@@ -470,20 +622,29 @@ export default function Config() {
                                 {index + 1}
                               </div>
                               <GripVertical className="mt-1 h-4 w-4 text-[var(--text-tertiary)]" />
-                              <div className="grid flex-1 gap-3 lg:grid-cols-[0.8fr_1.2fr_auto]">
-                                <input
-                                  type="text"
-                                  className="input"
-                                  value={preset.name}
-                                  placeholder="岗位名称"
-                                  onChange={(e) => updateJobPreset(preset.id, { name: e.target.value })}
-                                />
-                                <textarea
-                                  className="input min-h-[84px]"
-                                  value={preset.keywords}
-                                  placeholder="输入该岗位的搜索词，可按换行或逗号拆分多个关键词"
-                                  onChange={(e) => updateJobPreset(preset.id, { keywords: e.target.value })}
-                                />
+                              <div className="grid flex-1 gap-3 lg:grid-cols-[1.55fr_auto]">
+                                <div className="grid gap-3 lg:grid-cols-[0.7fr_1fr_0.38fr]">
+                                  <input
+                                    type="text"
+                                    className="input"
+                                    value={preset.name}
+                                    placeholder="岗位名称"
+                                    onChange={(e) => updateJobPreset(preset.id, { name: e.target.value })}
+                                  />
+                                  <textarea
+                                    className="input min-h-[84px]"
+                                    value={preset.keywords}
+                                    placeholder="输入该岗位的搜索词，可按换行或逗号拆分多个关键词"
+                                    onChange={(e) => updateJobPreset(preset.id, { keywords: e.target.value })}
+                                  />
+                                  <input
+                                    type="text"
+                                    className="input"
+                                    value={preset.city_name}
+                                    placeholder="城市"
+                                    onChange={(e) => updateJobPreset(preset.id, { city_name: e.target.value })}
+                                  />
+                                </div>
                                 <div className="flex items-start justify-end">
                                   <button
                                     type="button"
@@ -495,6 +656,8 @@ export default function Config() {
                                           ...config.search,
                                           default_job_preset_id: preset.id,
                                           keywords: preset.keywords,
+                                          city_name: preset.city_name,
+                                          city: preset.city_name,
                                         },
                                       })
                                     }
@@ -504,7 +667,7 @@ export default function Config() {
                                   <button
                                     type="button"
                                     className="rounded-full p-2 text-[var(--text-tertiary)] transition-colors hover:bg-[rgba(255,255,255,0.08)] hover:text-[var(--text-primary)]"
-                                    onClick={() => removeJobPreset(preset.id)}
+                                    onClick={() => ask({title:'删除岗位？',detail:`将移除「${preset.name}」的搜索设置，历史投递记录会保留。`,action:'确认删除',accept:() => removeJobPreset(preset.id)})}
                                     aria-label={`删除岗位 ${preset.name}`}
                                   >
                                     <X className="h-4 w-4" />
@@ -518,57 +681,7 @@ export default function Config() {
                     )}
                   </div>
 
-                  <div>
-                    <p className="text-[12px] text-[var(--text-tertiary)]">
-                      每个岗位都会单独保存。工作台启动任务时，你可以明确选择其中一个岗位去投递，而不是把所有岗位关键词混在一起搜索。
-                    </p>
-                    <details className="mt-2 rounded-xl border border-[var(--border-default)] bg-[rgba(255,255,255,0.01)] px-3 py-2">
-                      <summary className="cursor-pointer text-[12px] text-[var(--text-secondary)]">查看兼容字段（旧版关键词）</summary>
-                      <textarea
-                        className="input mt-3 min-h-[88px]"
-                        value={config.search.keywords}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            search: { ...config.search, keywords: e.target.value },
-                          })
-                        }
-                      />
-                    </details>
-                  </div>
                 </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="label">城市代码</label>
-                <input
-                  type="text"
-                  className="input"
-                  value={config.search.city}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      search: { ...config.search, city: e.target.value },
-                    })
-                  }
-                />
-              </div>
-
-              <div>
-                <label className="label">城市名称</label>
-                <input
-                  type="text"
-                  className="input"
-                  value={config.search.city_name}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      search: { ...config.search, city_name: e.target.value },
-                    })
-                  }
-                />
               </div>
             </div>
           </div>
@@ -583,7 +696,6 @@ export default function Config() {
             </div>
             <div>
               <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">筛选规则</h2>
-              <p className="text-[12px] text-[var(--text-tertiary)]">设置职位过滤条件和黑名单</p>
             </div>
           </div>
 
@@ -669,9 +781,9 @@ export default function Config() {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid sm:grid-cols-2 gap-4">
               <div>
-                <label className="label">薪资范围 (K)</label>
+                <label className="label">薪资范围（K，0 表示不限）</label>
                 <div className="flex items-center gap-2">
                   <input
                     type="number"
@@ -752,12 +864,11 @@ export default function Config() {
             </div>
             <div>
               <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">投递配置</h2>
-              <p className="text-[12px] text-[var(--text-tertiary)]">设置投递限制、问候语和AI参数</p>
             </div>
           </div>
 
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid sm:grid-cols-2 gap-4">
               <div>
                 <label className="label">每日投递上限（0=不限）</label>
                 <input
@@ -832,7 +943,7 @@ export default function Config() {
                   <input
                     type="text"
                     className="input flex-1"
-                    value={config.apply.resume_file || ''}
+                    value={(config.apply.resume_file || '').replace(/^[a-f0-9]{32}_/, '')}
                     readOnly
                     placeholder="未上传简历"
                   />
@@ -848,7 +959,7 @@ export default function Config() {
                   />
                   <button
                     onClick={() => resumeInputRef.current?.click()}
-                    disabled={uploadingResume}
+                    disabled={uploadingResume || saving}
                     className="btn btn-secondary"
                   >
                     {uploadingResume ? (
@@ -876,6 +987,11 @@ export default function Config() {
               />
             </div>
 
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" className="checkbox" checked={config.apply.dry_run}
+                onChange={e => setConfig({...config, apply:{...config.apply, dry_run:e.target.checked}})} />
+              模拟投递（不发送消息或简历）
+            </label>
             <div className="flex items-center gap-3">
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
@@ -889,7 +1005,7 @@ export default function Config() {
                     })
                   }
                 />
-                <span className="text-[14px] text-[var(--text-primary)]">投递前需确认</span>
+                <span className="text-[14px] text-[var(--text-primary)]">猎聘投递前先人工确认</span>
               </label>
             </div>
 
@@ -935,7 +1051,7 @@ export default function Config() {
                 </div>
 
                 {config.apply.ai.enabled && (
-                  <div className="grid grid-cols-3 gap-4">
+                  <div className="grid sm:grid-cols-3 gap-4">
                     <div>
                       <label className="label">模型</label>
                       <input

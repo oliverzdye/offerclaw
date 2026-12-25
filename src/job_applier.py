@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import re
@@ -20,10 +21,17 @@ from .ai_assistant import ApplyAIAssistant
 from .browser import Browser
 from .browser_actions import BrowserActionExecutor
 from .boss_agent import BossAgent, create_boss_agent
+from .boss_local_state import classify_chat_button, resume_delivery_confirmed
 from .database import Database
 
 
 class JobApplier:
+    BOSS_CHAT_BUTTON_SELECTOR = (
+        ".op-btn.op-btn-chat, .start-chat-btn, "
+        'a[ka="job-detail-start-chat"], button[ka="job-detail-start-chat"], '
+        '[class*="start-chat"], [class*="op-btn-chat"]'
+    )
+
     def __init__(self, config: dict, browser: Browser, db: Database):
         self.config = config
         self.apply_config = config.get("apply", {})
@@ -33,13 +41,16 @@ class JobApplier:
 
         self.browser = browser
         self.db = db
-        self.platform = self._normalize_platform(self.search_config.get("platform", "boss"))
+        self.platform = self._normalize_platform(
+            self.search_config.get("platform", "boss")
+        )
         self.base_url = self._platform_base_url(self.platform)
         self._should_stop = False
         self._current_job_deadline: Optional[float] = None
         self._progress_callback: Optional[Callable[[str], None]] = None
         self.last_failure_reason: str = ""
         self.last_skip_reason: str = ""
+        self.last_job_metrics: Dict = {}
 
         # OpenClaw-style safety gates.
         self.min_score = float(self.apply_config.get("min_score", 0))
@@ -47,19 +58,33 @@ class JobApplier:
         self.require_confirmation = bool(
             self.apply_config.get("require_confirmation", False)
         )
-        self.job_timeout_seconds = int(self.apply_config.get("job_timeout_seconds", 420) or 0)
+        self.job_timeout_seconds = int(
+            self.apply_config.get("job_timeout_seconds", 420) or 0
+        )
         self.resume_file = self._resolve_resume_file()
         self.require_configured_resume = bool(self.resume_file)
+        self.boss_use_common_greeting = bool(
+            self.apply_config.get("boss_use_common_greeting", False)
+        )
+        self.boss_common_greeting_index = max(
+            0, int(self.apply_config.get("boss_common_greeting_index", 0) or 0)
+        )
+        self.boss_select_resume_before_greeting = bool(
+            self.apply_config.get("boss_select_resume_before_greeting", False)
+        )
 
         self.ai_assistant = ApplyAIAssistant(config)
-        self.browser_actions = BrowserActionExecutor(browser, stop_checker=self._raise_if_interrupted)
+        self.browser_actions = BrowserActionExecutor(
+            browser, stop_checker=self._raise_if_interrupted
+        )
 
         self.boss_agent: Optional[BossAgent] = None
-        if self.platform == "boss":
-            ai_enabled = bool(self.apply_config.get("ai", {}).get("enabled", False))
-            if ai_enabled and self.ai_assistant.client:
-                self.boss_agent = create_boss_agent(self.browser, self.ai_assistant)
-                logger.info("BOSS直聘 AI Agent 已启用")
+        # Disable BossAgent for now
+        # if self.platform == "boss":
+        #     ai_enabled = bool(self.apply_config.get("ai", {}).get("enabled", False))
+        #     if ai_enabled and self.ai_assistant.client:
+        #         self.boss_agent = create_boss_agent(self.browser, self.ai_assistant)
+        #         logger.info("BOSS直聘 AI Agent 已启用")
 
         proxy_config = self.browser_config.get("proxy", {})
         if bool(proxy_config.get("enabled", False)):
@@ -98,13 +123,19 @@ class JobApplier:
         return False
 
     def _is_current_job_timed_out(self) -> bool:
-        return bool(self._current_job_deadline and time.time() >= self._current_job_deadline)
+        return bool(
+            self._current_job_deadline and time.time() >= self._current_job_deadline
+        )
 
     def _raise_if_interrupted(self, context: str = ""):
         if self._check_stopped():
             raise RuntimeError("任务已停止")
         if self._is_current_job_timed_out():
-            timeout_text = f"{self.job_timeout_seconds} 秒" if self.job_timeout_seconds > 0 else "已达到超时阈值"
+            timeout_text = (
+                f"{self.job_timeout_seconds} 秒"
+                if self.job_timeout_seconds > 0
+                else "已达到超时阈值"
+            )
             suffix = f"（{context}）" if context else ""
             raise TimeoutError(f"单个岗位处理超时：{timeout_text}{suffix}")
 
@@ -129,7 +160,26 @@ class JobApplier:
             return match.group(1)
         return ""
 
-    def _resolve_greeting(self, job: Dict) -> str:
+    def _normalize_url_for_compare(self, url: str) -> str:
+        if not url:
+            return ""
+        parsed = urlparse(url)
+        path = (parsed.path or "").strip().rstrip("/")
+        return f"{(parsed.netloc or '').lower()}{path}"
+
+    def _is_same_target_page(self, current_url: str, target_url: str) -> bool:
+        current_job_id = self._extract_liepin_job_id_from_url(current_url)
+        target_job_id = self._extract_liepin_job_id_from_url(target_url)
+        if current_job_id and target_job_id:
+            return current_job_id == target_job_id
+        return self._normalize_url_for_compare(
+            current_url
+        ) == self._normalize_url_for_compare(target_url)
+
+    def _resolve_greeting(self, job: Dict, allow_ai: bool = True) -> str:
+        reviewed = (job.get("_reviewed_greeting") or job.get("_ai_message") or "").strip()
+        if reviewed:
+            return reviewed
         configured = (self.apply_config.get("greeting") or "").strip()
         if configured:
             return configured
@@ -137,7 +187,7 @@ class JobApplier:
         # Backward compatibility: only use AI when explicitly enabled and no configured text.
         ai_enabled = bool(self.apply_config.get("ai", {}).get("enabled", False))
         auto_greet = bool(self.apply_config.get("auto_greet", False))
-        if ai_enabled and auto_greet:
+        if allow_ai and ai_enabled and auto_greet:
             return self.ai_assistant.generate_message(job)
         return "您好，我对这个职位很感兴趣。"
 
@@ -154,7 +204,9 @@ class JobApplier:
         if not self.resume_file or not os.path.exists(self.resume_file):
             return False
         try:
-            file_inputs = self.browser.find_elements_safe(By.CSS_SELECTOR, "input[type='file']")
+            file_inputs = self.browser.find_elements_safe(
+                By.CSS_SELECTOR, "input[type='file']"
+            )
         except Exception:
             file_inputs = []
         for inp in file_inputs:
@@ -235,14 +287,14 @@ class JobApplier:
             min_wait, max_wait = max_wait, min_wait
         wait_seconds = random.uniform(min_wait, max_wait)
         logger.info(f"{scene}：等待 {wait_seconds:.1f} 秒后刷新页面")
-        
+
         # 分段睡眠，每秒检查是否停止
         elapsed = 0
         while elapsed < wait_seconds:
             self._raise_if_interrupted(scene)
             time.sleep(1)
             elapsed += 1
-        
+
         try:
             self.browser.refresh()
             WebDriverWait(self.browser.driver, 20).until(
@@ -251,18 +303,17 @@ class JobApplier:
             time.sleep(1.5)
         except Exception as e:
             logger.warning(f"{scene}刷新后等待失败: {e}")
+        return wait_seconds
 
-    
     def _random_pause(self, min_time: float = None, max_time: float = None):
         if min_time is None:
             min_time = self.human_like_config.get("random_pause_min", 5)
         if max_time is None:
             max_time = self.human_like_config.get("random_pause_max", 15)
 
-        
         pause_time = random.uniform(min_time, max_time)
         logger.debug(f"随机暂停 {pause_time:.1f} 秒")
-        
+
         # 分段睡眠，每秒检查是否停止
         elapsed = 0
         while elapsed < pause_time:
@@ -278,22 +329,58 @@ class JobApplier:
             min_time, max_time = max_time, min_time
         pause_time = random.uniform(min_time, max_time)
         logger.debug(f"猎聘间隔暂停 {pause_time:.1f} 秒")
-        
+
         # 分段睡眠，每秒检查是否停止
         elapsed = 0
         while elapsed < pause_time:
             self._raise_if_interrupted("猎聘平台暂停")
             time.sleep(1)
             elapsed += 1
+        return pause_time
 
     def _liepin_micro_pause(self, min_time: float = 0.4, max_time: float = 0.8):
         pause_time = random.uniform(min_time, max_time)
         logger.debug(f"猎聘微等待 {pause_time:.2f} 秒")
         time.sleep(pause_time)
 
+    def _liepin_job_detail_ready(self) -> bool:
+        try:
+            page_source = self.browser.get_page_source() or ""
+            current_url = self.browser.get_current_url() or ""
+        except Exception:
+            return False
+
+        combined = f"{current_url}\n{page_source}"
+        markers = [
+            "job-title-box",
+            "job-main-title",
+            "job-apply-content",
+            "job-intro-content",
+            "立即沟通",
+            "投递简历",
+            "聊一聊",
+            "/job/",
+            "/a/",
+        ]
+        return any(marker in combined for marker in markers)
+
+    def _wait_for_liepin_job_detail_ready(self, timeout: int = 18) -> bool:
+        try:
+            WebDriverWait(self.browser.driver, timeout).until(
+                lambda _: self._liepin_job_detail_ready()
+                or self._is_security_verification_page(
+                    self.browser.get_page_source() or ""
+                )
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"等待猎聘职位详情页稳定超时: {e}")
+            return self._liepin_job_detail_ready()
+
     def _simulate_human_mouse_behavior(self):
         try:
             from selenium.webdriver.common.action_chains import ActionChains
+
             driver = self.browser.driver
 
             viewport_width = driver.execute_script("return window.innerWidth")
@@ -308,7 +395,9 @@ class JobApplier:
 
             actions = ActionChains(driver)
             for x, y in points:
-                actions.move_by_offset(x - viewport_width // 2, y - viewport_height // 2)
+                actions.move_by_offset(
+                    x - viewport_width // 2, y - viewport_height // 2
+                )
                 actions.pause(random.uniform(0.1, 0.3))
             actions.perform()
 
@@ -319,11 +408,16 @@ class JobApplier:
     def _hover_random_elements(self):
         try:
             from selenium.webdriver.common.action_chains import ActionChains
+
             driver = self.browser.driver
 
             hover_selectors = [
-                ".job-info", ".company-name", ".job-title",
-                ".salary", ".tag-list", ".job-detail-section"
+                ".job-info",
+                ".company-name",
+                ".job-title",
+                ".salary",
+                ".tag-list",
+                ".job-detail-section",
             ]
 
             for selector in hover_selectors:
@@ -343,11 +437,11 @@ class JobApplier:
 
     def _scroll_page_smoothly(self, direction: str = "down", iterations: int = 3):
         scroll_delay = self.human_like_config.get("page_scroll_delay", 2)
-        
+
         try:
             for i in range(iterations):
                 scroll_amount = random.randint(200, 400)
-                
+
                 if direction == "down":
                     self.browser.driver.execute_script(
                         f"window.scrollBy(0, {scroll_amount});"
@@ -356,10 +450,10 @@ class JobApplier:
                     self.browser.driver.execute_script(
                         f"window.scrollBy(0, -{scroll_amount});"
                     )
-                
+
                 current_delay = random.uniform(scroll_delay * 0.5, scroll_delay * 1.5)
                 time.sleep(current_delay)
-                
+
                 if i < iterations - 1 and random.random() < 0.2:
                     extra_delay = random.uniform(0.3, 0.8)
                     time.sleep(extra_delay)
@@ -368,13 +462,38 @@ class JobApplier:
 
     def login(self) -> bool:
         logger.info("开始登录流程...")
-        self.browser.open_url(self.base_url)
-        time.sleep(5)
+        if not self.browser.is_session_alive() and not self.browser.ensure_session():
+            return False
+
+        self._focus_boss_window()
+        try:
+            current_url = (self.browser.get_current_url() or "").lower()
+        except Exception:
+            current_url = ""
+
+        if "zhipin.com" in current_url:
+            logger.info(f"检测到当前已在BOSS页面，保留现场等待登录: {current_url}")
+            if self._looks_like_logged_in_boss_page():
+                logger.info("当前BOSS页面已显示登录导航")
+                return True
+            if self._is_security_verification_page() or self._detect_access_block():
+                logger.info("当前处于BOSS验证/风控页面，保持现场等待处理")
+                return True
+            if self._check_login_status():
+                logger.info("当前BOSS页面已登录")
+                return True
+        else:
+            self.browser.open_url(self.base_url)
+            time.sleep(5)
+
+        self._focus_boss_window()
 
         if self.browser.load_cookies():
             logger.info("Cookies已加载，等待页面稳定...")
             time.sleep(3)
-            
+
+            self._focus_boss_window()
+
             if self._check_login_status():
                 logger.info("使用Cookies登录成功")
                 return True
@@ -384,12 +503,13 @@ class JobApplier:
 
         logger.info("请手动扫码登录...")
         logger.info("登录后请等待页面完全加载...")
-        
+
         login_timeout = 300
         start_time = time.time()
-        
+
         while time.time() - start_time < login_timeout:
             time.sleep(2)
+            self._focus_boss_window()
             if self._check_login_status():
                 logger.info("检测到登录成功")
                 try:
@@ -397,7 +517,7 @@ class JobApplier:
                 except Exception as e:
                     logger.warning(f"保存Cookies失败: {e}")
                 return True
-            
+
             elapsed = int(time.time() - start_time)
             if elapsed % 30 == 0:
                 logger.info(f"等待登录中... ({elapsed}/{login_timeout}秒)")
@@ -405,17 +525,57 @@ class JobApplier:
         logger.error("登录超时，请重试")
         return False
 
+    def _focus_boss_window(self):
+        try:
+            driver = self.browser.driver
+            if not driver:
+                return
+            for handle in driver.window_handles:
+                driver.switch_to.window(handle)
+                current_url = (driver.current_url or "").lower()
+                if "zhipin.com" in current_url:
+                    self.browser._bind_task_window()
+                    return
+        except Exception as e:
+            logger.debug(f"聚焦 BOSS 标签页失败: {e}")
+
+    def _looks_like_logged_in_boss_page(self) -> bool:
+        try:
+            if not self.browser or not self.browser.driver:
+                return False
+            text = (
+                self.browser.execute_script(
+                    "return document.body ? (document.body.innerText || '') : '';"
+                )
+                or ""
+            )
+            return "消息" in text and "简历" in text and ("叶先生" in text or "上传附件简历" in text)
+        except Exception:
+            return False
+
     def _check_login_status(self) -> bool:
         try:
             time.sleep(2)
             page_source = self.browser.get_page_source()
-            page_source_lower = page_source.lower()
+
+            user_nav = self.browser.find_elements_safe(
+                By.CSS_SELECTOR, ".nav-figure, .user-nav, .geek-nav"
+            )
+            if user_nav and ("消息" in page_source or "我的" in page_source):
+                logger.info("登录状态验证成功")
+                return True
+
+            avatar = self.browser.find_elements_safe(
+                By.CSS_SELECTOR, ".avatar, .user-avatar, .nav-figure-img"
+            )
+            if avatar:
+                logger.info("登录状态验证成功")
+                return True
 
             login_box_selectors = [
                 ".login-box",
                 ".login-form",
                 ".login-dialog",
-                "[class*='login']",
                 "#login",
                 ".signin",
             ]
@@ -435,20 +595,6 @@ class JobApplier:
                 logger.warning("页面包含登录/注册链接，但无用户信息")
                 return False
 
-            user_nav = self.browser.find_elements_safe(
-                By.CSS_SELECTOR, ".nav-figure, .user-nav, .geek-nav"
-            )
-            if user_nav:
-                logger.info("登录状态验证成功")
-                return True
-
-            avatar = self.browser.find_elements_safe(
-                By.CSS_SELECTOR, ".avatar, .user-avatar, .nav-figure-img"
-            )
-            if avatar:
-                logger.info("登录状态验证成功")
-                return True
-
             logger.warning("未检测到明确的登录状态")
             return False
         except Exception as e:
@@ -456,47 +602,69 @@ class JobApplier:
             return False
 
     def _is_security_verification_page(self, page_source: str = "") -> bool:
-        indicators = [
+        source_indicators = [
             "安全验证",
-            "verify.html",
-            "_security_check=",
-            "/web/passport/zp/verify",
             "行为验证",
-            "验证码",
+            "短信验证",
+            "verifysms",
+            "safe.liepin.com",
+        ]
+        url_indicators = [
+            "verify.html",
+            "security.html",
+            "/web/passport/zp/verify",
+            "/web/user/safe/verify-slider",
+            "/web/common/security-check",
+            "safe.liepin.com",
         ]
         try:
             current_url = self.browser.get_current_url() or ""
         except Exception:
             current_url = ""
 
-        source = (page_source or "").lower()
+        visible_text = ""
+        try:
+            if self.browser and self.browser.driver:
+                visible_text = (
+                    self.browser.execute_script(
+                        "return document.body ? (document.body.innerText || '') : '';"
+                    )
+                    or ""
+                )
+        except Exception:
+            visible_text = ""
+        source = (visible_text or page_source or "").lower()
         url = current_url.lower()
-        return any(token.lower() in source or token.lower() in url for token in indicators)
+        return any(token.lower() in source for token in source_indicators) or any(
+            token.lower() in url for token in url_indicators
+        )
 
     def _wait_until_verification_passed(self, target_url: str, page: int):
         max_retry = int(self.search_config.get("security_verify_retry", 2))
         page_label = f"第{page}页" if isinstance(page, int) and page > 0 else "当前流程"
         for attempt in range(1, max_retry + 1):
-            wait_seconds = int(self.search_config.get("security_verify_wait_seconds", 90))
+            wait_seconds = int(
+                self.search_config.get("security_verify_wait_seconds", 90)
+            )
             poll_seconds = 2
             self._report_progress(
                 f"检测到安全验证页（{page_label}），请在浏览器完成验证。"
                 f"系统将最多等待 {wait_seconds} 秒 (第 {attempt}/{max_retry} 次)"
             )
             deadline = time.time() + max(5, wait_seconds)
-            
+
             check_count = 0
             while time.time() < deadline:
                 self._raise_if_interrupted("等待人工完成安全验证")
                 try:
                     source_now = self.browser.get_page_source()
                     check_count += 1
-                    
+
                     if not self._is_security_verification_page(source_now):
                         logger.info("安全验证已通过，继续抓取职位")
                         time.sleep(random.uniform(1, 2))
                         return
-                    
+
                     if check_count % 5 == 0:
                         try:
                             current_url = self.browser.get_current_url() or ""
@@ -514,7 +682,9 @@ class JobApplier:
 
             if "security-check.html" in current_url:
                 logger.info("检测到 security-check 中间页，先回首页再进入职位页")
-                self.browser_actions.run_checked({"action": "navigate", "url": self.base_url})
+                self.browser_actions.run_checked(
+                    {"action": "navigate", "url": self.base_url}
+                )
                 self._random_pause(1, 2)
 
             self.browser_actions.run_checked({"action": "navigate", "url": target_url})
@@ -528,7 +698,11 @@ class JobApplier:
         raise RuntimeError("连续重试后仍停留在安全验证页，已中止本轮任务，避免空跑")
 
     def _wait_for_manual_verification_if_needed(
-        self, target_url: str, scene: str, page: int = 0, navigate_to_target: bool = True
+        self,
+        target_url: str,
+        scene: str,
+        page: int = 0,
+        navigate_to_target: bool = True,
     ) -> bool:
         """If verification page is detected, pause for manual solve and continue."""
         try:
@@ -540,12 +714,31 @@ class JobApplier:
             return True
 
         logger.warning(f"{scene}：检测到验证码/安全验证，请手动完成后继续")
+        if bool(
+            self.search_config.get("stop_on_security_verification", True)
+        ):
+            platform_name = "猎聘" if self.platform == "liepin" else "BOSS直聘"
+            reason = f"{platform_name}触发安全验证，已停止当前批次，请手动验证后再恢复"
+            self._set_failure_reason(reason)
+            logger.error(reason)
+            return False
+
         try:
             self._wait_until_verification_passed(target_url, page)
             if navigate_to_target:
-                # Verification may land on middle pages, ensure we are back to target.
-                self.browser_actions.run_checked({"action": "navigate", "url": target_url})
-                time.sleep(1)
+                # Verification may already return to the target page.
+                # Re-opening the same protected job page immediately can retrigger SMS verification.
+                try:
+                    current_url = self.browser.get_current_url() or ""
+                except Exception:
+                    current_url = ""
+                if not self._is_same_target_page(current_url, target_url):
+                    self.browser_actions.run_checked(
+                        {"action": "navigate", "url": target_url}
+                    )
+                    time.sleep(1)
+                else:
+                    logger.info("安全验证通过后已回到目标页，跳过重复导航")
             return True
         except Exception as e:
             logger.error(f"{scene}：安全验证未通过或超时: {e}")
@@ -572,7 +765,9 @@ class JobApplier:
         resume_match = re.search(
             r"将于\\s*(\\d{4}-\\d{2}-\\d{2}\\s*\\d{2}:\\d{2})\\s*恢复正常", source
         )
-        resume_time = resume_match.group(1).strip() if resume_match else "页面未提供具体恢复时间"
+        resume_time = (
+            resume_match.group(1).strip() if resume_match else "页面未提供具体恢复时间"
+        )
         return (
             "BOSS风控限制访问：账户或IP已被临时限制。"
             f"预计恢复时间: {resume_time}。请停止自动请求，待恢复后再运行。"
@@ -583,7 +778,9 @@ class JobApplier:
             return self._search_jobs_liepin(page)
         return self._search_jobs_boss(page, browser_first)
 
-    def _search_jobs_boss(self, page: int = 1, browser_first: bool = True) -> List[Dict]:
+    def _search_jobs_boss(
+        self, page: int = 1, browser_first: bool = True
+    ) -> List[Dict]:
         keyword = self.search_config.get("keywords", "")
         city_name = self.search_config.get("city_name", "北京")
         strict_browser = bool(self.search_config.get("strict_browser_search", True))
@@ -648,25 +845,23 @@ class JobApplier:
         if browser_first and self.browser and self.browser_actions:
             for idx, url in enumerate(candidate_urls, start=1):
                 logger.info(f"搜索URL[{idx}/{len(candidate_urls)}]: {url}")
-                
+
                 if self.browser.rotate_proxy():
                     logger.info("代理已切换，需要重启浏览器")
                     self.browser.close()
                     self.browser.init_driver()
                     self.browser_actions = BrowserActionExecutor(self.browser)
-                
+
                 try:
                     initial_delay = random.uniform(20, 40)
                     logger.debug(f"初始延迟: {initial_delay:.2f}秒")
                     time.sleep(initial_delay)
-                    
+
                     self.browser_actions.run_checked({"action": "navigate", "url": url})
                     logger.info("等待页面加载...")
-                    
+
                     base_wait = random.uniform(20, 40)
                     time.sleep(base_wait)
-                    
-                    self._refresh_with_random_wait("搜索职位页")
 
                     try:
                         WebDriverWait(self.browser.driver, 25).until(
@@ -689,17 +884,28 @@ class JobApplier:
                         current_url = ""
 
                     page_source = self.browser.get_page_source()
-                    
+
                     block_reason = self._detect_access_block(page_source)
                     if block_reason:
                         raise RuntimeError(block_reason)
 
                     if self._is_security_verification_page(page_source):
-                        logger.warning("检测到安全验证页面，暂停等待手动验证...")
-                        if bool(self.search_config.get("fast_fallback_on_security", False)):
+                        logger.warning("检测到安全验证页面")
+                        if bool(
+                            self.search_config.get("stop_on_security_verification", True)
+                        ):
+                            raise RuntimeError(
+                                "BOSS直聘触发安全验证，已停止当前批次，请手动验证后再恢复"
+                            )
+                        logger.warning("当前配置允许等待人工处理安全验证")
+                        if bool(
+                            self.search_config.get("fast_fallback_on_security", False)
+                        ):
                             raise RuntimeError("检测到安全验证页，触发快速回退")
                         self._wait_until_verification_passed(url, page)
-                        self.browser_actions.run_checked({"action": "navigate", "url": url})
+                        self.browser_actions.run_checked(
+                            {"action": "navigate", "url": url}
+                        )
                         try:
                             WebDriverWait(self.browser.driver, 20).until(
                                 lambda d: "加载中" not in d.page_source
@@ -721,7 +927,7 @@ class JobApplier:
 
                     post_load_delay = random.uniform(20, 40)
                     time.sleep(post_load_delay)
-                    
+
                     self._scroll_page_smoothly("down", random.randint(2, 4))
                     time.sleep(random.uniform(20, 40))
                     self._scroll_page_smoothly("up", random.randint(1, 2))
@@ -748,7 +954,7 @@ class JobApplier:
                         )
 
                     try:
-                        debug_file = f"logs/page_source_{page}.html"
+                        debug_file = Path(self.config.get("_storage_dir", "logs")) / f"page_source_{page}.html"
                         with open(debug_file, "w", encoding="utf-8") as f:
                             f.write(page_source)
                         logger.debug(f"页面源码已保存到: {debug_file}")
@@ -762,13 +968,27 @@ class JobApplier:
                 except Exception as e:
                     last_error = e
                     logger.warning(f"搜索URL[{idx}]失败: {e}")
+                    if self._is_security_verification_page() or any(
+                        marker in str(e)
+                        for marker in (
+                            "安全验证",
+                            "行为验证",
+                            "验证码",
+                            "限制访问",
+                            "账户存在异常行为",
+                            "403",
+                        )
+                    ):
+                        break
                     if "invalid session" in str(e).lower():
                         logger.warning("检测到浏览器会话异常，提前切换到HTTP兜底")
                         break
                     continue
 
-        if strict_browser:
-            raise RuntimeError(f"浏览器抓取失败，已禁用HTTP兜底。最后错误: {last_error}")
+        if strict_browser and browser_first:
+            raise RuntimeError(
+                f"浏览器抓取失败，已禁用HTTP兜底。最后错误: {last_error}"
+            )
 
         logger.warning("浏览器抓取失败，尝试HTTP兜底抓取")
         for idx, url in enumerate(candidate_urls, start=1):
@@ -798,7 +1018,9 @@ class JobApplier:
                             tokens.append(tk)
                     tokens = [t.lower() for t in tokens if t]
                     for job in homepage_jobs:
-                        combined = f"{job.get('title', '')} {job.get('company', '')}".lower()
+                        combined = (
+                            f"{job.get('title', '')} {job.get('company', '')}".lower()
+                        )
                         if any(t in combined for t in tokens):
                             keyword_hits.append(job)
                 if keyword_hits:
@@ -810,10 +1032,11 @@ class JobApplier:
             last_error = e
             logger.warning(f"首页推荐抓取失败: {e}")
 
-        cached_jobs = self._load_jobs_from_cache()
-        if cached_jobs:
-            logger.warning(f"使用本地缓存职位兜底: {len(cached_jobs)} 个")
-            return cached_jobs
+        if browser_first:
+            cached_jobs = self._load_jobs_from_cache()
+            if cached_jobs:
+                logger.warning(f"使用本地缓存职位兜底: {len(cached_jobs)} 个")
+                return cached_jobs
 
         raise RuntimeError(f"多种搜索入口均失败，最后错误: {last_error}")
 
@@ -868,12 +1091,16 @@ class JobApplier:
             logger.warning(f"猎聘职位列表等待超时: {e}")
 
         page_source = self.browser.get_page_source()
+        if self._is_security_verification_page(page_source):
+            raise RuntimeError(
+                "猎聘触发安全验证，已停止当前批次，请手动验证后再恢复"
+            )
         jobs = self._parse_liepin_job_list(page_source)
         if jobs:
             return jobs
 
         try:
-            debug_file = f"logs/liepin_page_source_{page}.html"
+            debug_file = Path(self.config.get("_storage_dir", "logs")) / f"liepin_page_source_{page}.html"
             with open(debug_file, "w", encoding="utf-8") as f:
                 f.write(page_source)
             logger.warning(f"猎聘职位为空，已保存页面源码: {debug_file}")
@@ -888,6 +1115,8 @@ class JobApplier:
             "data/debug_search.html",
             "logs/page_source.html",
         ]
+        if "_storage_dir" in self.config:
+            patterns = [str(Path(self.config["_storage_dir"]) / Path(pattern).name) for pattern in patterns]
         candidates: List[Path] = []
         for pattern in patterns:
             for fp in glob(pattern):
@@ -913,9 +1142,7 @@ class JobApplier:
         return []
 
     def _fetch_page_source_via_http(self, url: str) -> str:
-        headers = {
-            "User-Agent": self.browser_config_user_agent()
-        }
+        headers = {"User-Agent": self.browser_config_user_agent()}
         req = Request(url, headers=headers, method="GET")
         try:
             with urlopen(req, timeout=30) as resp:
@@ -984,7 +1211,9 @@ class JobApplier:
             for selector in legacy_selectors:
                 found = soup.select(selector)
                 if found:
-                    logger.info(f"使用旧版选择器 '{selector}' 找到 {len(found)} 个职位容器")
+                    logger.info(
+                        f"使用旧版选择器 '{selector}' 找到 {len(found)} 个职位容器"
+                    )
                     raw_items = found
                     break
 
@@ -995,7 +1224,9 @@ class JobApplier:
         deduped_items = []
         seen_urls = set()
         for item in raw_items:
-            link = item if item.name == "a" else item.select_one('a[href*="/job_detail/"]')
+            link = (
+                item if item.name == "a" else item.select_one('a[href*="/job_detail/"]')
+            )
             if not link:
                 continue
             href = (link.get("href") or "").strip()
@@ -1053,7 +1284,9 @@ class JobApplier:
         raw_url = (link.get("href") or "").strip()
         if not raw_url:
             return None
-        full_url = raw_url if raw_url.startswith("http") else f"{self.base_url}{raw_url}"
+        full_url = (
+            raw_url if raw_url.startswith("http") else f"{self.base_url}{raw_url}"
+        )
         job_id = self._extract_liepin_job_id_from_url(full_url)
         if not job_id:
             return None
@@ -1067,7 +1300,12 @@ class JobApplier:
         if not title:
             for div in link.select("div"):
                 txt = div.get_text(strip=True)
-                if txt and "【" not in txt and "】" not in txt and "k" not in txt.lower():
+                if (
+                    txt
+                    and "【" not in txt
+                    and "】" not in txt
+                    and "k" not in txt.lower()
+                ):
                     title = txt
                     break
         if not title:
@@ -1092,8 +1330,8 @@ class JobApplier:
         company_selectors = [
             'div[data-nick="job-detail-company-info"] span.ellipsis-1',
             'div[data-nick="job-detail-company-info"] span',
-            '.company-name',
-            '.job-company',
+            ".company-name",
+            ".job-company",
             'span[class*="company"]',
             'a[data-nick="job-detail-company-info"]',
         ]
@@ -1165,17 +1403,23 @@ class JobApplier:
             )
             salary = salary_elem.get_text(strip=True) if salary_elem else ""
 
-            tag_elems = job_link.select(".job-text span, .tag-list li, span[class*='tag']")
+            tag_elems = job_link.select(
+                ".job-text span, .tag-list li, span[class*='tag']"
+            )
             tags = [t.get_text(strip=True) for t in tag_elems]
             experience = ""
             education = ""
             for token in tags:
                 if not experience and (
-                    "年" in token or "应届" in token or "不限" in token or "经验" in token
+                    "年" in token
+                    or "应届" in token
+                    or "不限" in token
+                    or "经验" in token
                 ):
                     experience = token
                 if not education and any(
-                    edu in token for edu in ("博士", "硕士", "本科", "大专", "中专", "高中")
+                    edu in token
+                    for edu in ("博士", "硕士", "本科", "大专", "中专", "高中")
                 ):
                     education = token
 
@@ -1332,23 +1576,57 @@ class JobApplier:
             if job_id:
                 job["job_id"] = job_id
         self._current_job_deadline = (
-            time.time() + self.job_timeout_seconds if self.job_timeout_seconds > 0 else None
+            time.time() + self.job_timeout_seconds
+            if self.job_timeout_seconds > 0
+            else None
         )
+        started_at = time.monotonic()
+        usage_before = self.ai_assistant.usage_totals()
+        status = "failed"
         try:
             if self.platform == "liepin":
-                return self._apply_job_liepin(job)
-            return self._apply_job_boss(job)
+                status = self._apply_job_liepin(job)
+            else:
+                status = self._apply_job_boss(job)
+            return status
         except TimeoutError as exc:
             logger.warning(str(exc))
             self._set_failure_reason(str(exc))
             if job_id:
                 self.db.log_action(job_id, "apply", "failed", str(exc))
-            return "failed"
+            return status
         finally:
             self._current_job_deadline = None
+            usage_after = self.ai_assistant.usage_totals()
+            self.last_job_metrics = {
+                "platform": self.platform,
+                "status": status,
+                "decision_source": "local_dom",
+                "model_calls": usage_after["model_calls"] - usage_before["model_calls"],
+                "input_tokens": usage_after["input_tokens"] - usage_before["input_tokens"],
+                "output_tokens": usage_after["output_tokens"] - usage_before["output_tokens"],
+                "elapsed_seconds": round(time.monotonic() - started_at, 2),
+                "manual_review": "人工" in self.last_failure_reason
+                or "安全验证" in self.last_failure_reason,
+                "duplicate_prevented": status == "skipped" and any(
+                    marker in self.last_skip_reason
+                    for marker in ("重复", "已投递", "已与招聘方沟通", "继续沟通")
+                ),
+            }
+            metric_job_id = job.get("job_id") or job_id
+            if metric_job_id:
+                try:
+                    self.db.log_action(
+                        metric_job_id, "automation_metrics", "recorded",
+                        json.dumps(self.last_job_metrics, ensure_ascii=False),
+                    )
+                except Exception as exc:
+                    logger.warning(f"记录岗位模型用量失败: {exc}")
 
     def _apply_job_boss(self, job: Dict) -> str:
-        self._report_progress(f"BOSS投递进度: 准备打开职位详情页 - {job.get('title', '未知职位')}")
+        self._report_progress(
+            f"BOSS投递进度: 准备打开职位详情页 - {job.get('title', '未知职位')}"
+        )
         if self._check_stopped():
             return "skipped"
         job_id = job.get("job_id")
@@ -1373,10 +1651,24 @@ class JobApplier:
             logger.info(f"职位已投递过(公司+职位): {title} - {company}")
             return "skipped"
 
-        if self.db.has_successful_apply_record(job.get("url") or "", company, title):
+        if self.db.has_successful_apply_record(
+            job.get("url") or "", company, title, job_id
+        ):
             self._set_skip_reason("apply_records 中存在成功投递记录")
             logger.info(f"职位已在投递记录中成功处理过: {title} - {company}")
-            self.db.log_action(job_id, "apply", "skipped", "apply_records中存在成功投递记录")
+            self.db.log_action(
+                job_id, "apply", "skipped", "apply_records中存在成功投递记录"
+            )
+            return "skipped"
+
+        if self.db.has_contacted_apply_record(
+            job.get("url") or "", company, title, job_id
+        ):
+            self._set_skip_reason("已与招聘方沟通过，避免重复打招呼")
+            logger.info(f"职位已与招聘方沟通过，跳过重复联系: {title} - {company}")
+            self.db.log_action(
+                job_id, "apply", "skipped", "已与招聘方沟通过，避免重复打招呼"
+            )
             return "skipped"
 
         if self._below_score_threshold(job):
@@ -1386,7 +1678,7 @@ class JobApplier:
         if not url:
             return "failed"
 
-        greeting = self._resolve_greeting(job)
+        greeting = self._resolve_greeting(job, allow_ai=False)
 
         if not self._confirm_before_apply(job, greeting):
             self._set_skip_reason("用户未确认本次投递")
@@ -1404,9 +1696,19 @@ class JobApplier:
         self._report_progress("BOSS投递进度: 进入职位页前等待")
         self._random_pause(20, 40)
         self.browser_actions.run_checked({"action": "navigate", "url": url})
-        self._refresh_with_random_wait("投递前职位页")
+        try:
+            page_source = self.browser.get_page_source()
+        except Exception:
+            page_source = ""
+        block_reason = self._detect_access_block(page_source)
+        if block_reason:
+            self._set_failure_reason(block_reason)
+            self.db.log_action(job_id, "apply", "failed", block_reason)
+            return "failed"
         if not self._wait_for_manual_verification_if_needed(url, "Boss投递前职位页"):
-            self.db.log_action(job_id, "apply", "failed", "Boss投递前安全验证未通过")
+            reason = self.last_failure_reason or "Boss投递前安全验证未通过"
+            self._set_failure_reason(reason)
+            self.db.log_action(job_id, "apply", "failed", reason)
             return "failed"
 
         self._report_progress("BOSS投递进度: 已打开职位页，准备模拟浏览")
@@ -1423,35 +1725,41 @@ class JobApplier:
                 {
                     "action": "wait",
                     "by": "css",
-                    "selector": ".op-btn.op-btn-chat, .start-chat-btn",
+                    "selector": self.BOSS_CHAT_BUTTON_SELECTOR,
                     "state": "clickable",
                     "timeout": 8,
                 }
             )
             if not wait_result.get("ok", False):
-                if self._wait_for_manual_verification_if_needed(url, "Boss等待沟通按钮"):
+                if self._wait_for_manual_verification_if_needed(
+                    url, "Boss等待沟通按钮"
+                ):
                     wait_result = self.browser_actions.run(
                         {
                             "action": "wait",
                             "by": "css",
-                            "selector": ".op-btn.op-btn-chat, .start-chat-btn",
+                            "selector": self.BOSS_CHAT_BUTTON_SELECTOR,
                             "state": "clickable",
                             "timeout": 8,
                         }
                     )
             if not wait_result.get("ok", False):
+                reason = "未找到沟通按钮"
+                self._set_failure_reason(reason)
                 logger.warning(f"未找到沟通按钮: {job.get('title')}")
-                self.db.log_action(job_id, "apply", "failed", "未找到沟通按钮")
+                self.db.log_action(job_id, "apply", "failed", reason)
                 snapshot = self.browser_actions.run(
                     {"action": "snapshot", "filename": f"apply_fail_{job_id}.png"}
                 )
                 if snapshot.get("ok", False):
-                    self.db.log_action(job_id, "debug", "snapshot", snapshot.get("path", ""))
+                    self.db.log_action(
+                        job_id, "debug", "snapshot", snapshot.get("path", "")
+                    )
                 return "failed"
 
             chat_btn = self.browser.wait_for_clickable(
                 By.CSS_SELECTOR,
-                ".op-btn.op-btn-chat, .start-chat-btn",
+                self.BOSS_CHAT_BUTTON_SELECTOR,
                 timeout=8,
             )
             if not chat_btn:
@@ -1460,7 +1768,14 @@ class JobApplier:
                 return "failed"
 
             btn_text = chat_btn.text.strip()
-            if "立即沟通" not in btn_text and "继续沟通" not in btn_text:
+            button_state = classify_chat_button(btn_text)
+            if button_state == "contacted":
+                reason = "已与招聘方沟通（页面显示继续沟通），避免重复打招呼"
+                self._set_skip_reason(reason)
+                self.db.update_status(job_id, "chatting")
+                self.db.log_action(job_id, "apply", "skipped", reason)
+                return "skipped"
+            if button_state != "new":
                 self._set_skip_reason(f"职位状态不允许沟通: {btn_text}")
                 logger.info(f"职位状态不允许沟通: {btn_text}")
                 self.db.update_status(job_id, "unavailable")
@@ -1475,17 +1790,19 @@ class JobApplier:
                 {
                     "action": "click",
                     "by": "css",
-                    "selector": ".op-btn.op-btn-chat, .start-chat-btn",
+                    "selector": self.BOSS_CHAT_BUTTON_SELECTOR,
                     "timeout": 8,
                 }
             )
             if not click_result.get("ok", False):
-                if self._wait_for_manual_verification_if_needed(url, "Boss点击沟通按钮"):
+                if self._wait_for_manual_verification_if_needed(
+                    url, "Boss点击沟通按钮"
+                ):
                     click_result = self.browser_actions.run(
                         {
                             "action": "click",
                             "by": "css",
-                            "selector": ".op-btn.op-btn-chat, .start-chat-btn",
+                            "selector": self.BOSS_CHAT_BUTTON_SELECTOR,
                             "timeout": 8,
                         }
                     )
@@ -1497,28 +1814,59 @@ class JobApplier:
             if not self._wait_for_manual_verification_if_needed(
                 url, "Boss点击沟通后", navigate_to_target=False
             ):
-                self.db.log_action(job_id, "apply", "failed", "Boss点击沟通后安全验证未通过")
+                reason = self.last_failure_reason or "Boss点击沟通后安全验证未通过"
+                self._set_failure_reason(reason)
+                self.db.log_action(
+                    job_id, "apply", "failed", reason
+                )
                 return "failed"
 
-            self._report_progress("BOSS投递进度: 已进入沟通页，准备发送招呼语")
-            self._send_greeting(job, greeting)
+            # Opening a chat may already create contact; never retry this job blindly.
+            self.db.update_status(job_id, "chatting")
+            resume_confirmation_before = self._page_contains_resume_sent_tokens()
+            resume_sent_before_greeting = False
+            if self.boss_select_resume_before_greeting:
+                self._report_progress("BOSS投递进度: 准备先选择并发送简历")
+                resume_sent_before_greeting = self._try_send_resume_from_chat()
 
-            self._report_progress("BOSS投递进度: 准备发送简历")
-            resume_sent = self._try_send_resume_from_chat()
-            source = ""
-            try:
-                source = (self.browser.get_page_source() or "").lower()
-            except Exception:
-                pass
-            resume_tokens = ["已发送简历", "简历已发送", "简历已投递", "附件简历"]
-            resume_confirmed = resume_sent or any(t.lower() in source for t in resume_tokens)
+            greeting = (
+                greeting if self.boss_use_common_greeting
+                else self._resolve_greeting(job)
+            )
+            self._report_progress("BOSS投递进度: 已进入沟通页，准备发送招呼语")
+            greeting_attempted = self._send_greeting(job, greeting)
+            if not greeting_attempted:
+                reason = "已进入聊天窗口，招呼语发送状态未确认；请人工检查后再继续"
+                self._set_failure_reason(reason)
+                self.db.log_action(job_id, "apply", "failed", reason)
+                return "failed"
+
+            resume_sent = resume_sent_before_greeting
+            if not resume_sent:
+                self._report_progress("BOSS投递进度: 准备发送简历")
+                resume_sent = self._try_send_resume_from_chat()
+            resume_confirmed = (
+                resume_sent
+                and not resume_confirmation_before
+                and self._page_contains_resume_sent_tokens()
+            )
             if self.require_configured_resume and not resume_sent:
-                self.db.log_action(job_id, "apply", "failed", "Boss未完成配置简历文件上传")
-                logger.error(f"Boss未完成配置简历文件上传: {job.get('title')} - {job.get('company')}")
+                self._set_failure_reason("已进入聊天窗口，配置简历文件上传状态未确认；请人工检查")
+                self.db.log_action(
+                    job_id, "apply", "failed", self.last_failure_reason
+                )
+                logger.error(
+                    f"Boss未完成配置简历文件上传: {job.get('title')} - {job.get('company')}"
+                )
                 return "failed"
             if not resume_confirmed:
-                self.db.log_action(job_id, "apply", "failed", "Boss开聊后未确认发送简历")
-                logger.error(f"Boss开聊后未确认发送简历: {job.get('title')} - {job.get('company')}")
+                self._set_failure_reason("已进入聊天窗口，简历发送状态未确认；请人工检查")
+                self.db.log_action(
+                    job_id, "apply", "failed", self.last_failure_reason
+                )
+                logger.error(
+                    f"Boss开聊后未确认发送简历: {job.get('title')} - {job.get('company')}"
+                )
                 return "failed"
 
             self.db.update_status(job_id, "applied")
@@ -1532,6 +1880,7 @@ class JobApplier:
             return "success"
 
         except Exception as e:
+            self._set_failure_reason(str(e))
             logger.error(f"投递失败: {job.get('title')} - {e}")
             self.db.log_action(job_id, "apply", "failed", str(e))
 
@@ -1540,6 +1889,47 @@ class JobApplier:
                 return self._apply_job_boss_with_ai(job, greeting)
 
             return "failed"
+
+    def inspect_boss_page(self) -> Dict:
+        """Inspect BOSS session and detail-page controls without clicking anything."""
+        if self.platform != "boss":
+            raise RuntimeError("仅支持检查 BOSS直聘 页面")
+        page_source = self.browser.get_page_source() or ""
+        current_url = self.browser.get_current_url() or ""
+        block_reason = self._detect_access_block(page_source)
+        security_required = self._is_security_verification_page(page_source)
+        selectors = self.BOSS_CHAT_BUTTON_SELECTOR
+        buttons = self.browser.find_elements_safe(By.CSS_SELECTOR, selectors)
+        visible_buttons = []
+        for button in buttons:
+            try:
+                if button.is_displayed():
+                    visible_buttons.append((button.text or "").strip())
+            except Exception:
+                continue
+
+        source_lower = page_source.lower()
+        logged_in = any(
+            token in source_lower
+            for token in (
+                "nav-avatar",
+                "geek-avatar",
+                "user-nav",
+                "nav-figure",
+                "我的在线简历",
+                "我的投递",
+            )
+        )
+        return {
+            "url": current_url,
+            "title": self.browser.driver.title if self.browser.driver else "",
+            "logged_in": logged_in,
+            "security_required": security_required,
+            "blocked": bool(block_reason),
+            "block_reason": block_reason or "",
+            "chat_button_found": bool(visible_buttons),
+            "chat_button_texts": visible_buttons[:5],
+        }
 
     def _apply_job_boss_with_ai(self, job: Dict, greeting: str) -> str:
         """Use AI Agent to handle complex BOSS situations that fixed scripts can't handle."""
@@ -1569,16 +1959,17 @@ class JobApplier:
             if result.get("ok"):
                 self.db.update_status(job_id, "applied")
                 self.db.log_action(
-                    job_id,
-                    "apply",
-                    "success",
-                    f"AI Agent 成功投递: {job.get('title')}"
+                    job_id, "apply", "success", f"AI Agent 成功投递: {job.get('title')}"
                 )
-                logger.success(f"AI Agent 成功投递: {job.get('title')} - {job.get('company')}")
+                logger.success(
+                    f"AI Agent 成功投递: {job.get('title')} - {job.get('company')}"
+                )
                 return "success"
             else:
                 reason = result.get("reason", "未知原因")
-                self.db.log_action(job_id, "apply", "failed", f"AI Agent 失败: {reason}")
+                self.db.log_action(
+                    job_id, "apply", "failed", f"AI Agent 失败: {reason}"
+                )
                 logger.warning(f"AI Agent 投递失败: {job.get('title')} - {reason}")
                 return "failed"
 
@@ -1588,7 +1979,9 @@ class JobApplier:
             return "failed"
 
     def _apply_job_liepin(self, job: Dict) -> str:
-        self._report_progress(f"猎聘投递进度: 准备打开职位详情页 - {job.get('title', '未知职位')}")
+        self._report_progress(
+            f"猎聘投递进度: 准备打开职位详情页 - {job.get('title', '未知职位')}"
+        )
         job_id = job.get("job_id")
         if not job_id:
             job_id = self._extract_liepin_job_id_from_url(job.get("url") or "")
@@ -1609,10 +2002,24 @@ class JobApplier:
             logger.info(f"职位已投递过(公司+职位): {title} - {company}")
             return "skipped"
 
-        if self.db.has_successful_apply_record(job.get("url") or "", company, title):
+        if self.db.has_successful_apply_record(
+            job.get("url") or "", company, title, job_id
+        ):
             self._set_skip_reason("apply_records 中存在成功投递记录")
             logger.info(f"职位已在投递记录中成功处理过: {title} - {company}")
-            self.db.log_action(job_id, "apply", "skipped", "apply_records中存在成功投递记录")
+            self.db.log_action(
+                job_id, "apply", "skipped", "apply_records中存在成功投递记录"
+            )
+            return "skipped"
+
+        if self.db.has_contacted_apply_record(
+            job.get("url") or "", company, title, job_id
+        ):
+            self._set_skip_reason("已与招聘方沟通过，避免重复打招呼")
+            logger.info(f"职位已与招聘方沟通过，跳过重复联系: {title} - {company}")
+            self.db.log_action(
+                job_id, "apply", "skipped", "已与招聘方沟通过，避免重复打招呼"
+            )
             return "skipped"
 
         if self._below_score_threshold(job):
@@ -1638,19 +2045,35 @@ class JobApplier:
             return "dry_run"
 
         self._report_progress("猎聘投递进度: 进入职位页前等待")
-        self._liepin_pause()
-        self.browser_actions.run_checked({"action": "navigate", "url": url})
-        self._refresh_with_random_wait(
-            "猎聘投递前职位页",
-            min_key="liepin_refresh_wait_min",
-            max_key="liepin_refresh_wait_max",
-            default_min=2,
-            default_max=4,
+        pause_seconds = self._liepin_pause()
+        self._report_progress(
+            f"猎聘投递进度: 职位页前等待完成（{pause_seconds:.1f} 秒），准备打开职位详情页"
         )
+        self.browser_actions.run_checked({"action": "navigate", "url": url})
+        self._report_progress("猎聘投递进度: 已发起职位页打开，等待页面稳定")
+        detail_ready = self._wait_for_liepin_job_detail_ready()
+        if not detail_ready:
+            self._report_progress("猎聘投递进度: 职位页首次加载不完整，执行一次谨慎刷新")
+            refresh_wait_seconds = self._refresh_with_random_wait(
+                "猎聘投递前职位页",
+                min_key="liepin_refresh_wait_min",
+                max_key="liepin_refresh_wait_max",
+                default_min=2,
+                default_max=4,
+            )
+            self._report_progress(
+                "猎聘投递进度: 页面已刷新并稳定"
+                f"（额外等待 {refresh_wait_seconds:.1f} 秒），准备检查安全验证"
+            )
+        else:
+            self._report_progress("猎聘投递进度: 职位页已完成首轮加载，准备检查安全验证")
+        self._report_progress("猎聘投递进度: 正在检查是否出现验证码或安全验证")
         if not self._wait_for_manual_verification_if_needed(url, "猎聘投递前职位页"):
-            self._set_failure_reason("猎聘投递前安全验证未通过")
-            self.db.log_action(job_id, "apply", "failed", "猎聘投递前安全验证未通过")
+            reason = self.last_failure_reason or "猎聘投递前安全验证未通过"
+            self._set_failure_reason(reason)
+            self.db.log_action(job_id, "apply", "failed", reason)
             return "failed"
+        self._report_progress("猎聘投递进度: 职位页已稳定，准备轻微滚动后查找投递入口")
         self._scroll_page_smoothly("down", random.randint(1, 2))
         self._report_progress("猎聘投递进度: 已打开职位页，准备查找投递入口")
 
@@ -1659,7 +2082,15 @@ class JobApplier:
         except Exception:
             source = ""
 
-        unavailable_keywords = ["已停招", "已下线", "已关闭", "职位已关闭", "职位已下线", "暂停招聘", "停止招聘"]
+        unavailable_keywords = [
+            "已停招",
+            "已下线",
+            "已关闭",
+            "职位已关闭",
+            "职位已下线",
+            "暂停招聘",
+            "停止招聘",
+        ]
         if any(kw in source for kw in unavailable_keywords):
             self._set_skip_reason("猎聘职位已停招/下线")
             logger.info(f"猎聘职位已停招/下线: {job.get('title')}")
@@ -1679,7 +2110,15 @@ class JobApplier:
             }
         )
         if not wait_result.get("ok", False):
-            if self._wait_for_manual_verification_if_needed(url, "猎聘等待投递入口"):
+            verification_ready = self._wait_for_manual_verification_if_needed(
+                url, "猎聘等待投递入口"
+            )
+            if not verification_ready and self.last_failure_reason:
+                self.db.log_action(
+                    job_id, "apply", "failed", self.last_failure_reason
+                )
+                return "failed"
+            if verification_ready:
                 wait_result = self.browser_actions.run(
                     {
                         "action": "wait",
@@ -1706,24 +2145,24 @@ class JobApplier:
             # 猎聘流程：先找"聊一聊"按钮，点击后才会出现"投简历"按钮
             chat_selectors = [
                 'a[data-selector="chat-chat"]',
-                '.chat-btn',
+                ".chat-btn",
                 '//a[contains(., "聊一聊")]',
                 '//button[contains(., "聊一聊")]',
             ]
 
             apply_selectors = [
                 'a[data-selector="apply-job"]',
-                '.job-apply',
-                '.apply-btn',
+                ".job-apply",
+                ".apply-btn",
                 '//a[contains(., "投简历")]',
                 '//button[contains(., "投简历")]',
                 '//a[contains(., "申请")]',
                 '//button[contains(., "申请")]',
             ]
-            
+
             chat_btn = None
             apply_btn = None
-            
+
             # 先尝试找"聊一聊"按钮
             for sel in chat_selectors:
                 try:
@@ -1738,7 +2177,7 @@ class JobApplier:
                         break
                 except Exception:
                     continue
-            
+
             # 如果没有"聊一聊"按钮，尝试找"投简历"按钮
             if not chat_btn:
                 for sel in apply_selectors:
@@ -1746,12 +2185,20 @@ class JobApplier:
                         if sel.startswith("//"):
                             apply_btn = self.browser.find_element_safe(By.XPATH, sel)
                         else:
-                            apply_btn = self.browser.find_element_safe(By.CSS_SELECTOR, sel)
-                        if apply_btn and apply_btn.is_displayed() and apply_btn.is_enabled():
+                            apply_btn = self.browser.find_element_safe(
+                                By.CSS_SELECTOR, sel
+                            )
+                        if (
+                            apply_btn
+                            and apply_btn.is_displayed()
+                            and apply_btn.is_enabled()
+                        ):
                             text = (apply_btn.text or "").strip()
                             if "已投递" in text or "已申请" in text:
                                 self._set_skip_reason("猎聘页面显示已投递")
-                                self.db.log_action(job_id, "apply", "skipped", "猎聘显示已投递")
+                                self.db.log_action(
+                                    job_id, "apply", "skipped", "猎聘显示已投递"
+                                )
                                 return "skipped"
                             logger.info(f"找到猎聘投递按钮: {sel}, 文本: {text}")
                             target_selector = sel
@@ -1759,7 +2206,7 @@ class JobApplier:
                             break
                     except Exception:
                         continue
-            
+
             if not chat_btn and not apply_btn:
                 self.db.log_action(job_id, "apply", "failed", "猎聘按钮不可点击")
                 self._set_failure_reason("猎聘按钮不可点击")
@@ -1771,40 +2218,53 @@ class JobApplier:
 
         # 根据选择器类型设置 by 参数
         by_type = "xpath" if target_selector.startswith("//") else "css"
-        click_result = self.browser_actions.run(
-            {
-                "action": "click",
-                "by": by_type,
-                "selector": target_selector,
-                "timeout": 8,
-            }
+        target_element = chat_btn if action_type == "chat" else apply_btn
+        self._report_progress(
+            f"猎聘投递进度: 已识别{'聊一聊' if action_type == 'chat' else '投简历'}入口，准备点击"
         )
-        if not click_result.get("ok", False):
-            if self._wait_for_manual_verification_if_needed(url, "猎聘点击投递入口"):
-                click_result = self.browser_actions.run(
-                    {
-                        "action": "click",
-                        "by": by_type,
-                        "selector": target_selector,
-                        "timeout": 8,
-                    }
+        click_ok = self._click_liepin_entry_button(
+            target_element,
+            target_selector,
+            by_type,
+            description=f"猎聘{action_type}入口点击",
+        )
+        if not click_ok:
+            verification_ready = self._wait_for_manual_verification_if_needed(
+                url, "猎聘点击投递入口"
+            )
+            if not verification_ready and self.last_failure_reason:
+                self.db.log_action(
+                    job_id, "apply", "failed", self.last_failure_reason
                 )
-            if not click_result.get("ok", False):
-                self.db.log_action(job_id, "apply", "failed", click_result.get("error", "点击失败"))
-                self._set_failure_reason(click_result.get("error", "点击失败"))
+                return "failed"
+            if verification_ready:
+                click_ok = self._click_liepin_entry_button(
+                    target_element,
+                    target_selector,
+                    by_type,
+                    description=f"猎聘{action_type}入口点击(验证后重试)",
+                )
+            if not click_ok:
+                self.db.log_action(job_id, "apply", "failed", "猎聘入口点击失败")
+                self._set_failure_reason("猎聘入口点击失败")
                 return "failed"
 
         # 点击后立即检测弹窗，不要等待太久
         self._liepin_micro_pause()
-        
+
         success_tokens = ["已投递", "投递成功", "申请成功"]
 
         if action_type == "chat":
+            self._report_progress("猎聘投递进度: 已点击聊一聊入口，等待聊天窗口出现")
+            if not self._wait_for_liepin_chat_window_ready():
+                self._report_progress("猎聘投递进度: 聊天窗口出现较慢，继续尝试发送招呼语")
             # 点击"聊一聊"后，发送问候语，然后找"投简历"按钮
             self._report_progress("猎聘投递进度: 已进入聊天窗口，准备发送招呼语")
+            self.db.update_status(job_id, "chatting")
+            self.db.log_action(job_id, "apply", "chatting", "已进入猎聘聊天窗口，准备发送招呼语")
             self._send_greeting(job, greeting)
             self._liepin_micro_pause()
-            
+
             # 在聊天窗口中找"投简历"按钮
             self._report_progress("猎聘投递进度: 准备在聊天窗口中发送简历")
             apply_in_chat_selectors = [
@@ -1813,35 +2273,25 @@ class JobApplier:
                 '//a[contains(., "发简历")]',
                 '//button[contains(., "发简历")]',
                 'a[data-selector="apply-job"]',
-                '.job-apply',
-                '.apply-btn',
+                ".job-apply",
+                ".apply-btn",
             ]
-            
-            apply_found = False
-            for sel in apply_in_chat_selectors:
-                try:
-                    by_type_inner = "xpath" if sel.startswith("//") else "css"
-                    click_inner = self.browser_actions.run({
-                        "action": "click",
-                        "by": by_type_inner,
-                        "selector": sel,
-                        "timeout": 3,
-                    })
-                    if click_inner.get("ok", False):
-                        logger.info(f"点击聊一聊后，找到并点击了投简历按钮: {sel}")
-                        apply_found = True
-                        self._liepin_micro_pause()
-                        break
-                except Exception:
-                    continue
-            
+
+            apply_found = self._click_first_visible_element(
+                apply_in_chat_selectors,
+                description="点击聊一聊后，找到并点击了投简历按钮",
+                fallback_timeout=1,
+            )
+            if apply_found:
+                self._liepin_micro_pause()
+
             if apply_found:
                 # 处理简历选择弹窗
                 dialog_handled = self._handle_liepin_resume_select_dialog()
                 if dialog_handled:
                     logger.info("猎聘: 已处理简历选择弹窗")
                     self._liepin_micro_pause()
-            
+
             # 检查是否成功
             if self._page_contains_liepin_resume_success_tokens():
                 self.db.update_status(job_id, "applied")
@@ -1851,9 +2301,11 @@ class JobApplier:
                     "success",
                     f"猎聘投递成功: {job.get('title')} | 消息: {greeting}",
                 )
-                logger.success(f"猎聘投递成功: {job.get('title')} - {job.get('company')}")
+                logger.success(
+                    f"猎聘投递成功: {job.get('title')} - {job.get('company')}"
+                )
                 return "success"
-            
+
             # 如果没找到投简历按钮，尝试发送简历
             resume_sent = self._try_liepin_send_resume_from_chat()
             if resume_sent or self._page_contains_liepin_resume_success_tokens():
@@ -1864,11 +2316,15 @@ class JobApplier:
                     "success",
                     f"猎聘投递成功(发送简历): {job.get('title')} | 消息: {greeting}",
                 )
-                logger.success(f"猎聘投递成功: {job.get('title')} - {job.get('company')}")
+                logger.success(
+                    f"猎聘投递成功: {job.get('title')} - {job.get('company')}"
+                )
                 return "success"
 
             self.db.log_action(job_id, "apply", "failed", "猎聘聊天中未确认发送简历")
-            logger.error(f"猎聘聊天中未确认发送简历: {job.get('title')} - {job.get('company')}")
+            logger.error(
+                f"猎聘聊天中未确认发送简历: {job.get('title')} - {job.get('company')}"
+            )
             self._set_failure_reason("猎聘聊天中未确认发送简历")
             return "failed"
 
@@ -1877,7 +2333,7 @@ class JobApplier:
             # 点击"投简历"后可能会出现简历选择弹窗，立即处理
             logger.info("猎聘: 点击投简历后，尝试处理简历选择弹窗...")
             dialog_handled = self._handle_liepin_resume_select_dialog()
-            
+
             if dialog_handled:
                 logger.info("猎聘: 已处理简历选择弹窗")
                 # 等待页面更新
@@ -1887,7 +2343,7 @@ class JobApplier:
                 resume_sent = self._try_liepin_send_resume_from_chat()
                 if not resume_sent:
                     logger.warning("猎聘投递: 未能发送简历，但继续尝试完成投递")
-            
+
             # 重新获取页面源码检查成功标记
             if self._page_contains_liepin_resume_success_tokens():
                 self.db.update_status(job_id, "applied")
@@ -1897,9 +2353,11 @@ class JobApplier:
                     "success",
                     f"猎聘投递成功: {job.get('title')} | 消息: {greeting}",
                 )
-                logger.success(f"猎聘投递成功: {job.get('title')} - {job.get('company')}")
+                logger.success(
+                    f"猎聘投递成功: {job.get('title')} - {job.get('company')}"
+                )
                 return "success"
-            
+
             # 如果弹窗处理成功但没有检测到成功标记，也认为是成功
             if dialog_handled:
                 self.db.update_status(job_id, "applied")
@@ -1909,10 +2367,14 @@ class JobApplier:
                     "success",
                     f"猎聘投递成功(通过弹窗): {job.get('title')}",
                 )
-                logger.success(f"猎聘投递成功(通过弹窗): {job.get('title')} - {job.get('company')}")
+                logger.success(
+                    f"猎聘投递成功(通过弹窗): {job.get('title')} - {job.get('company')}"
+                )
                 return "success"
-            
-            self.db.log_action(job_id, "apply", "failed", "点击投简历后未检测到成功标记")
+
+            self.db.log_action(
+                job_id, "apply", "failed", "点击投简历后未检测到成功标记"
+            )
             self._set_failure_reason("点击投简历后未检测到成功标记")
             return "failed"
 
@@ -1926,8 +2388,12 @@ class JobApplier:
             if resume_sent:
                 self.db.log_action(job_id, "apply", "success", "已发起聊一聊并发送简历")
             else:
-                self.db.log_action(job_id, "apply", "success", "已发起聊一聊并检测到投递成功标记")
-            logger.success(f"猎聘沟通/投递成功: {job.get('title')} - {job.get('company')}")
+                self.db.log_action(
+                    job_id, "apply", "success", "已发起聊一聊并检测到投递成功标记"
+                )
+            logger.success(
+                f"猎聘沟通/投递成功: {job.get('title')} - {job.get('company')}"
+            )
             return "success"
 
         self.db.log_action(
@@ -1936,7 +2402,9 @@ class JobApplier:
             "failed",
             "已发起聊一聊，但未检测到发送成功",
         )
-        logger.error(f"猎聘聊一聊后未确认发送成功: {job.get('title')} - {job.get('company')}")
+        logger.error(
+            f"猎聘聊一聊后未确认发送成功: {job.get('title')} - {job.get('company')}"
+        )
         self._set_failure_reason("已发起聊一聊，但未检测到发送成功")
         return "failed"
 
@@ -1977,9 +2445,13 @@ class JobApplier:
             )
             if click.get("ok", False):
                 time.sleep(random.uniform(0.8, 1.5))
-                if self.require_configured_resume and self._try_upload_configured_resume():
+                if (
+                    self.require_configured_resume
+                    and self._try_upload_configured_resume()
+                ):
                     logger.info("BOSS直聘: 点击发送入口后已上传附件简历")
                     time.sleep(random.uniform(0.8, 1.5))
+                self._select_boss_resume_if_visible()
                 confirm_clicked = self._click_resume_send_button()
                 logger.info("BOSS直聘: 已点击简历发送按钮")
                 if confirm_clicked:
@@ -2007,9 +2479,13 @@ class JobApplier:
             )
             if click.get("ok", False):
                 time.sleep(random.uniform(0.8, 1.5))
-                if self.require_configured_resume and self._try_upload_configured_resume():
+                if (
+                    self.require_configured_resume
+                    and self._try_upload_configured_resume()
+                ):
                     logger.info("BOSS直聘: 点击发送入口后已上传附件简历")
                     time.sleep(random.uniform(0.8, 1.5))
+                self._select_boss_resume_if_visible()
                 confirm_clicked = self._click_resume_send_button()
                 logger.info("BOSS直聘: 已点击简历发送按钮")
                 if confirm_clicked:
@@ -2022,7 +2498,78 @@ class JobApplier:
         logger.warning("BOSS直聘: 未找到简历发送按钮，且未确认附件简历已发送")
         return False
 
+    def _select_boss_resume_if_visible(self) -> bool:
+        try:
+            result = self.browser.execute_script(
+                """
+                const isVisible = (node) => {
+                  if (!node) return false;
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') return false;
+                  return rect.width > 0 && rect.height > 0;
+                };
+                const clickNode = (node) => {
+                  if (!node || !isVisible(node)) return false;
+                  try { node.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+                  try { node.click(); } catch (_) {}
+                  try {
+                    node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                  } catch (_) {}
+                  return true;
+                };
+                const textOf = (node) => (node.innerText || node.textContent || '').trim();
+                const dialogRoots = Array.from(document.querySelectorAll(
+                  '[role="dialog"], [class*="modal"], [class*="dialog"], [class*="popup"], [class*="layer"], [class*="resume"]'
+                )).filter((node) => isVisible(node) && textOf(node).includes('简历'));
+                const roots = dialogRoots.length ? dialogRoots : [document];
+
+                for (const root of roots) {
+                  const inputs = Array.from(root.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(isVisible);
+                  const input = inputs.find((node) => !node.checked) || inputs[0];
+                  if (clickNode(input)) {
+                    return { ok: true, stage: 'input_selected' };
+                  }
+                }
+
+                const selectors = [
+                  '.resume-item',
+                  '.resume-card',
+                  '.resume-list li',
+                  '[class*="resume"][class*="item"]',
+                  '[class*="resume"][class*="card"]',
+                  '[class*="resume"][class*="list"] li',
+                  'label'
+                ];
+                for (const root of roots) {
+                  for (const selector of selectors) {
+                    const nodes = Array.from(root.querySelectorAll(selector)).filter((node) => {
+                      if (!isVisible(node)) return false;
+                      const text = textOf(node);
+                      if (!text || !text.includes('简历')) return false;
+                      if (text.includes('发送') || text.includes('确认') || text.includes('上传')) return false;
+                      return true;
+                    });
+                    if (clickNode(nodes[0])) {
+                      return { ok: true, stage: 'card_selected' };
+                    }
+                  }
+                }
+
+                return { ok: false, stage: dialogRoots.length ? 'resume_option_not_found' : 'dialog_not_found' };
+                """
+            )
+            if result and result.get("ok"):
+                logger.info(f"BOSS直聘: 已选中简历({result.get('stage')})")
+                time.sleep(random.uniform(0.4, 0.8))
+                return True
+            logger.debug(f"BOSS直聘: 未检测到需要选择的简历弹窗: {result}")
+        except Exception as exc:
+            logger.debug(f"BOSS直聘选择简历失败: {exc}")
+        return False
+
     def _click_resume_send_button(self) -> bool:
+        self._select_boss_resume_if_visible()
         send_button_candidates = [
             "//button[contains(normalize-space(.), '发送简历')]",
             "//button[contains(normalize-space(.), '发送附件简历')]",
@@ -2053,18 +2600,131 @@ class JobApplier:
 
     def _page_contains_resume_sent_tokens(self) -> bool:
         try:
-            source = (self.browser.get_page_source() or "").lower()
+            evidence = self.browser.execute_script(
+                """
+                const visible = (node) => {
+                  if (!node) return false;
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  return style.display !== 'none' && style.visibility !== 'hidden'
+                    && rect.width > 0 && rect.height > 0;
+                };
+                const read = (selectors) => Array.from(document.querySelectorAll(selectors))
+                  .filter(visible).map(node => (node.innerText || '').trim())
+                  .filter(Boolean).join(' ');
+                return {
+                  chat: read('.message-item, .chat-message, .message-list li, .chat-record li'),
+                  toast: read('[role="alert"], .toast, .el-message, .message-tip')
+                };
+                """
+            ) or {}
         except Exception:
             return False
-        tokens = [
-            "已发送简历",
-            "简历已发送",
-            "简历已投递",
-            "附件简历已发送",
-            "附件简历",
-            "发送成功",
-        ]
-        return any(token.lower() in source for token in tokens)
+        return resume_delivery_confirmed(
+            evidence.get("chat", ""), evidence.get("toast", "")
+        )
+
+    def _send_boss_common_greeting(self) -> bool:
+        """Send the configured BOSS quick reply from the Common tab."""
+        try:
+            result = self.browser.execute_script(
+                """
+                const targetIndex = arguments[0] || 0;
+                const isVisible = (node) => {
+                  if (!node) return false;
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') return false;
+                  return rect.width > 0 && rect.height > 0;
+                };
+                const clickNode = (node) => {
+                  if (!node || !isVisible(node)) return false;
+                  try { node.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+                  try { node.click(); } catch (_) {}
+                  try {
+                    node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                  } catch (_) {}
+                  return true;
+                };
+                const nodeText = (node) => (node.innerText || node.textContent || '').trim();
+                const candidates = Array.from(document.querySelectorAll('button, a, span, div, li, [role="button"], [role="tab"]'))
+                  .filter(isVisible);
+
+                const commonTab = candidates.find((node) => {
+                  const text = nodeText(node);
+                  return text === '常用' || text === '常用语' || text.includes('常用语');
+                });
+                if (!clickNode(commonTab)) {
+                  return { ok: false, stage: 'common_tab_not_found' };
+                }
+
+                return { ok: true, stage: 'tab_clicked' };
+                """,
+                self.boss_common_greeting_index,
+            )
+            if not result or not result.get("ok"):
+                logger.warning(f"BOSS常用语页签点击失败: {result}")
+                return False
+
+            time.sleep(random.uniform(0.4, 0.8))
+            phrase_result = self.browser.execute_script(
+                """
+                const targetIndex = arguments[0] || 0;
+                const isVisible = (node) => {
+                  if (!node) return false;
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') return false;
+                  return rect.width > 0 && rect.height > 0;
+                };
+                const clickNode = (node) => {
+                  if (!node || !isVisible(node)) return false;
+                  try { node.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+                  try { node.click(); } catch (_) {}
+                  try {
+                    node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                  } catch (_) {}
+                  return true;
+                };
+                const textOf = (node) => (node.innerText || node.textContent || '').trim();
+                const roots = Array.from(document.querySelectorAll(
+                  '[class*="phrase"], [class*="common"], [class*="reply"], [class*="quick"], [class*="template"], [class*="greet"], [class*="chat"]'
+                )).filter(isVisible);
+                const scope = roots.length ? roots : [document];
+                const blocked = ['常用', '常用语', '添加', '新增', '编辑', '删除', '管理', '换一换'];
+                const phrases = [];
+
+                for (const root of scope) {
+                  const nodes = Array.from(root.querySelectorAll('li, p, div, span, button, a, [role="button"]')).filter(isVisible);
+                  for (const node of nodes) {
+                    const text = textOf(node);
+                    if (!text || text.length < 2) continue;
+                    if (blocked.some((token) => text === token || text.includes(token))) continue;
+                    if (text.length > 260) continue;
+                    if (phrases.some((item) => item.text === text)) continue;
+                    phrases.push({ node, text });
+                  }
+                }
+
+                const picked = phrases[targetIndex] || phrases[0];
+                if (!picked || !clickNode(picked.node)) {
+                  return { ok: false, stage: 'phrase_not_found', count: phrases.length };
+                }
+                return { ok: true, stage: 'phrase_clicked', text: picked.text, count: phrases.length };
+                """,
+                self.boss_common_greeting_index,
+            )
+            if phrase_result and phrase_result.get("ok"):
+                logger.info(
+                    f"BOSS直聘: 已点击常用语第 {self.boss_common_greeting_index + 1} 条"
+                )
+                time.sleep(random.uniform(0.6, 1.0))
+                return True
+            logger.warning(f"BOSS常用语点击失败: {phrase_result}")
+            return False
+        except Exception as exc:
+            logger.warning(f"BOSS常用语发送失败: {exc}")
+            return False
 
     def _page_contains_liepin_resume_success_tokens(self) -> bool:
         try:
@@ -2077,6 +2737,8 @@ class JobApplier:
             "申请成功",
             "简历已发送",
             "已发送简历",
+            "已向对方发送简历",
+            "已给对方发送简历",
             "发送成功",
             "已申请",
             "附件简历",
@@ -2084,6 +2746,495 @@ class JobApplier:
             "发送附件简历",
         ]
         return any(token.lower() in source for token in tokens)
+
+    def _click_first_visible_element(
+        self,
+        selectors: List[str],
+        *,
+        description: str,
+        fallback_timeout: int = 1,
+    ) -> bool:
+        for selector in selectors:
+            by_type = By.XPATH if selector.startswith("//") else By.CSS_SELECTOR
+            try:
+                elements = self.browser.find_elements_safe(by_type, selector)
+            except Exception:
+                elements = []
+
+            for element in elements[:3]:
+                try:
+                    if element and element.is_displayed() and element.is_enabled():
+                        self.browser.human_click(element)
+                        logger.info(f"{description}: {selector}")
+                        return True
+                except Exception:
+                    continue
+
+            if fallback_timeout <= 0:
+                continue
+
+            click = self.browser_actions.run(
+                {
+                    "action": "click",
+                    "by": "xpath" if selector.startswith("//") else "css",
+                    "selector": selector,
+                    "timeout": fallback_timeout,
+                }
+            )
+            if click.get("ok", False):
+                logger.info(f"{description}(等待后): {selector}")
+                return True
+
+        return False
+
+    def _click_first_visible_text_match(
+        self,
+        texts: List[str],
+        *,
+        description: str,
+    ) -> bool:
+        try:
+            clicked_text = self.browser.execute_script(
+                """
+                const targets = Array.from(document.querySelectorAll('button, a, div, span, label'));
+                const wanted = arguments[0] || [];
+                for (const node of targets) {
+                    const text = (node.innerText || node.textContent || '').trim();
+                    if (!text) continue;
+                    if (!wanted.some(token => text.includes(token))) continue;
+                    const style = window.getComputedStyle(node);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const rect = node.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    node.click();
+                    return text;
+                }
+                return null;
+                """,
+                texts,
+            )
+            if clicked_text:
+                logger.info(f"{description}: {clicked_text}")
+                return True
+        except Exception as exc:
+            logger.debug(f"{description}失败: {exc}")
+        return False
+
+    def _wait_for_liepin_chat_window_ready(self, timeout_seconds: float = 12.0) -> bool:
+        deadline = time.time() + max(3.0, float(timeout_seconds or 0))
+        selectors = [
+            "#chat-input",
+            ".chat-input",
+            ".chat-box",
+            ".im-chat",
+            ".chat-toolbar",
+            ".chat-box-ft",
+            'textarea[placeholder*="输入"]',
+            'div[contenteditable="true"]',
+        ]
+        while time.time() < deadline:
+            self._raise_if_interrupted("等待猎聘聊天窗口出现")
+            for selector in selectors:
+                try:
+                    elements = self.browser.find_elements_safe(By.CSS_SELECTOR, selector)
+                except Exception:
+                    elements = []
+                for element in elements[:3]:
+                    try:
+                        if element and element.is_displayed():
+                            return True
+                    except Exception:
+                        continue
+            time.sleep(0.25)
+        return False
+
+    def _click_liepin_entry_button(
+        self,
+        element,
+        selector: str,
+        by_type: str,
+        *,
+        description: str,
+    ) -> bool:
+        self._raise_if_interrupted(f"{description}前")
+        try:
+            if element and element.is_displayed() and element.is_enabled():
+                try:
+                    self.browser.execute_script(
+                        """
+                        const node = arguments[0];
+                        if (!node) return false;
+                        try { node.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+                        try { node.click(); } catch (_) {}
+                        try {
+                          node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                        } catch (_) {}
+                        return true;
+                        """,
+                        element,
+                    )
+                    logger.info(f"{description}(元素直点): {selector}")
+                    return True
+                except Exception as exc:
+                    logger.debug(f"{description}元素直点失败: {exc}")
+        except Exception:
+            pass
+
+        click_result = self.browser_actions.run(
+            {
+                "action": "click",
+                "by": by_type,
+                "selector": selector,
+                "timeout": 2,
+            }
+        )
+        if click_result.get("ok", False):
+            logger.info(f"{description}(动作点击): {selector}")
+            return True
+        logger.warning(f"{description}失败: {click_result.get('error', '点击失败')}")
+        return False
+
+    def _click_liepin_dialog_primary_action(self) -> bool:
+        try:
+            clicked = self.browser.execute_script(
+                """
+                const wanted = ['立即投递', '确认投递', '发送简历', '投递'];
+                const containers = Array.from(document.querySelectorAll('[class*="modal"], [class*="dialog"], .layer-content'));
+                const visibleContainers = containers.filter(node => {
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') return false;
+                  if (rect.width <= 0 || rect.height <= 0) return false;
+                  const text = (node.innerText || node.textContent || '').trim();
+                  return text.includes('选择附件简历') || text.includes('在线简历') || text.includes('附件简历');
+                });
+                const roots = visibleContainers.length ? visibleContainers : [document];
+                for (const root of roots) {
+                  const buttons = Array.from(root.querySelectorAll('button, a, [role="button"]'));
+                  for (const node of buttons) {
+                    const text = (node.innerText || node.textContent || '').trim();
+                    if (!wanted.some(token => text.includes(token))) continue;
+                    const style = window.getComputedStyle(node);
+                    const rect = node.getBoundingClientRect();
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    if (node.disabled || node.getAttribute('aria-disabled') === 'true') continue;
+                    node.click();
+                    return text;
+                  }
+                }
+                return null;
+                """
+            )
+            if clicked:
+                logger.info(f"已点击猎聘弹窗主按钮: {clicked}")
+                return True
+        except Exception as exc:
+            logger.debug(f"猎聘弹窗主按钮点击失败: {exc}")
+        return False
+
+    def _complete_liepin_resume_dialog_fast(self) -> bool:
+        """在可见的猎聘简历弹窗里定向选择第一份简历并点击主按钮。"""
+        try:
+            result = self.browser.execute_script(
+                """
+                const dialogTokens = ['选择附件简历', '在线简历', '附件简历'];
+                const primaryTokens = ['立即投递', '确认投递', '发送简历', '投递'];
+
+                const isVisible = (node) => {
+                  if (!node) return false;
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') return false;
+                  return rect.width > 0 && rect.height > 0;
+                };
+
+                const dialogRoots = Array.from(
+                  document.querySelectorAll('[class*="modal"], [class*="dialog"], .layer-content, [role="dialog"]')
+                ).filter((node) => {
+                  if (!isVisible(node)) return false;
+                  const text = (node.innerText || node.textContent || '').trim();
+                  return dialogTokens.some((token) => text.includes(token));
+                });
+
+                if (!dialogRoots.length) {
+                  return { ok: false, stage: 'dialog_not_found' };
+                }
+
+                const root = dialogRoots[dialogRoots.length - 1];
+
+                const clickNode = (node) => {
+                  if (!node || !isVisible(node)) return false;
+                  try { node.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+                  try { node.click(); } catch (_) {}
+                  try {
+                    node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                  } catch (_) {}
+                  return true;
+                };
+
+                let selected = false;
+                const radioSelectors = [
+                  'input[type="radio"]',
+                  '[role="radio"]',
+                  '.radio',
+                  '.resume-item',
+                  '.resume-card',
+                  '.resume-list li',
+                  '[class*="resume"] [class*="item"]',
+                ];
+
+                for (const selector of radioSelectors) {
+                  const nodes = Array.from(root.querySelectorAll(selector)).filter(isVisible);
+                  if (!nodes.length) continue;
+                  const target = nodes[0];
+                  if (clickNode(target)) {
+                    selected = true;
+                    break;
+                  }
+                }
+
+                const buttons = Array.from(root.querySelectorAll('button, a, [role="button"]')).filter(isVisible);
+                for (const button of buttons) {
+                  const text = (button.innerText || button.textContent || '').trim();
+                  if (!primaryTokens.some((token) => text.includes(token))) continue;
+                  if (button.disabled || button.getAttribute('aria-disabled') === 'true') continue;
+                  clickNode(button);
+                  return { ok: true, stage: 'submit_clicked', text, selected };
+                }
+
+                return { ok: false, stage: 'submit_not_found', selected };
+                """
+            )
+            if isinstance(result, dict) and result.get("ok"):
+                logger.info(
+                    f"猎聘弹窗快速提交流程成功: stage={result.get('stage')}, text={result.get('text')}, selected={result.get('selected')}"
+                )
+                return True
+            logger.debug(f"猎聘弹窗快速提交流程未完成: {result}")
+        except Exception as exc:
+            logger.debug(f"猎聘弹窗快速提交流程失败: {exc}")
+        return False
+
+    def _wait_for_liepin_resume_delivery_confirmation(self, timeout_seconds: float = 8.0) -> bool:
+        """等待猎聘发简历后的可见确认。"""
+        deadline = time.time() + max(2.0, float(timeout_seconds or 0))
+        while time.time() < deadline:
+            self._raise_if_interrupted("等待猎聘发送简历确认")
+            if self._page_contains_liepin_resume_success_tokens():
+                return True
+            try:
+                state = self.browser.execute_script(
+                    """
+                    const isVisible = (node) => {
+                      if (!node) return false;
+                      const style = window.getComputedStyle(node);
+                      const rect = node.getBoundingClientRect();
+                      if (style.display === 'none' || style.visibility === 'hidden') return false;
+                      return rect.width > 0 && rect.height > 0;
+                    };
+
+                    const pageText = (document.body?.innerText || '').trim();
+                    const dialogRoots = Array.from(
+                      document.querySelectorAll('[class*="modal"], [class*="dialog"], .layer-content, [role="dialog"]')
+                    ).filter((node) => {
+                      if (!isVisible(node)) return false;
+                      const text = (node.innerText || node.textContent || '').trim();
+                      return text.includes('选择附件简历') || text.includes('在线简历') || text.includes('附件简历');
+                    });
+
+                    return {
+                      dialogOpen: dialogRoots.length > 0,
+                      pageText,
+                    };
+                    """
+                )
+                if isinstance(state, dict):
+                    page_text = str(state.get("pageText") or "")
+                    dialog_open = bool(state.get("dialogOpen"))
+                    if any(
+                        token in page_text
+                        for token in ["已发送简历", "简历已发送", "发送成功", "已投递", "申请成功"]
+                    ):
+                        return True
+                    if not dialog_open and any(
+                        token in page_text for token in ["发简历", "附件简历", "在线简历"]
+                    ):
+                        # 弹窗已消失且页面已进入简历相关状态，给一次短缓冲再复检。
+                        time.sleep(0.4)
+                        if self._page_contains_liepin_resume_success_tokens():
+                            return True
+            except Exception:
+                pass
+            time.sleep(0.35)
+        return False
+
+    def _type_liepin_chat_greeting_fast(self, message: str) -> bool:
+        try:
+            filled = self.browser.execute_script(
+                """
+                const message = arguments[0] || '';
+                const candidates = Array.from(
+                  document.querySelectorAll(
+                    '#chat-input, .chat-input, textarea[placeholder*="输入"], textarea, div[contenteditable="true"]'
+                  )
+                );
+                for (const node of candidates) {
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') continue;
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  node.focus();
+                  if (node.tagName === 'TEXTAREA' || node.tagName === 'INPUT') {
+                    node.value = message;
+                    node.dispatchEvent(new Event('input', { bubbles: true }));
+                    node.dispatchEvent(new Event('change', { bubbles: true }));
+                  } else {
+                    node.textContent = message;
+                    node.dispatchEvent(new InputEvent('input', { bubbles: true, data: message, inputType: 'insertText' }));
+                  }
+                  return true;
+                }
+                return false;
+                """,
+                message,
+            )
+            return bool(filled)
+        except Exception as exc:
+            logger.debug(f"猎聘聊天快速填入招呼语失败: {exc}")
+            return False
+
+    def _clear_liepin_chat_input(self) -> bool:
+        try:
+            cleared = self.browser.execute_script(
+                """
+                const candidates = Array.from(
+                  document.querySelectorAll(
+                    '#chat-input, .chat-input, textarea[placeholder*="输入"], textarea, div[contenteditable="true"]'
+                  )
+                );
+                for (const node of candidates) {
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') continue;
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  node.focus();
+                  if (node.tagName === 'TEXTAREA' || node.tagName === 'INPUT') {
+                    node.value = '';
+                    node.dispatchEvent(new Event('input', { bubbles: true }));
+                    node.dispatchEvent(new Event('change', { bubbles: true }));
+                  } else {
+                    node.textContent = '';
+                    node.dispatchEvent(new InputEvent('input', { bubbles: true, data: null, inputType: 'deleteContentBackward' }));
+                  }
+                  return true;
+                }
+                return false;
+                """
+            )
+            return bool(cleared)
+        except Exception as exc:
+            logger.debug(f"清空猎聘聊天输入框失败: {exc}")
+            return False
+
+    def _is_liepin_chat_send_enabled(self) -> bool:
+        try:
+            state = self.browser.execute_script(
+                """
+                const wanted = ['发送', '发出'];
+                const candidates = Array.from(
+                  document.querySelectorAll(".send-btn, button[type='submit'], .btn-send, .chat-box button, .im-chat button")
+                );
+                for (const node of candidates) {
+                  const text = (node.innerText || node.textContent || '').trim();
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') continue;
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  if (text && wanted.some(token => text.includes(token))) {
+                    return !(node.disabled || node.getAttribute('aria-disabled') === 'true');
+                  }
+                }
+                return false;
+                """
+            )
+            return bool(state)
+        except Exception as exc:
+            logger.debug(f"检查猎聘发送按钮状态失败: {exc}")
+            return False
+
+    def _click_liepin_chat_resume_button_fast(self) -> bool:
+        try:
+            clicked = self.browser.execute_script(
+                """
+                const wanted = ['发简历', '发送简历', '投简历', '附件简历', '发附件'];
+                const isVisible = (node) => {
+                  if (!node) return false;
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') return false;
+                  return rect.width > 0 && rect.height > 0;
+                };
+
+                const roots = Array.from(document.querySelectorAll('.chat-box-ft, .chat-toolbar, .chat-input-toolbar, .im-chat-toolbar, .sojob-chat-toolbar, .chat-box, .im-chat'))
+                  .filter(isVisible);
+                const scopes = roots.length ? roots : [document];
+
+                for (const root of scopes) {
+                  const nodes = Array.from(root.querySelectorAll('button, a, div, span, [role="button"]'));
+                  for (const node of nodes) {
+                    const text = (node.innerText || node.textContent || '').trim();
+                    if (!text || !wanted.some((token) => text.includes(token))) continue;
+                    if (!isVisible(node)) continue;
+                    const disabled = node.disabled || node.getAttribute?.('aria-disabled') === 'true';
+                    if (disabled) continue;
+                    const target = node.closest?.('button, a, [role="button"]') || node;
+                    target.click();
+                    try {
+                      target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                    } catch (_) {}
+                    return text;
+                  }
+                }
+                return null;
+                """
+            )
+            if clicked:
+                logger.info(f"已点击猎聘聊天区发简历按钮: {clicked}")
+                return True
+        except Exception as exc:
+            logger.debug(f"猎聘聊天区发简历按钮点击失败: {exc}")
+        return False
+
+    def _click_liepin_chat_send_fast(self) -> bool:
+        try:
+            clicked = self.browser.execute_script(
+                """
+                const wanted = ['发送', '发出'];
+                const candidates = Array.from(
+                  document.querySelectorAll(".send-btn, button[type='submit'], .btn-send, .chat-box button, .im-chat button")
+                );
+                for (const node of candidates) {
+                  const text = (node.innerText || node.textContent || '').trim();
+                  const style = window.getComputedStyle(node);
+                  const rect = node.getBoundingClientRect();
+                  if (style.display === 'none' || style.visibility === 'hidden') continue;
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  if (node.disabled || node.getAttribute('aria-disabled') === 'true') continue;
+                  if (text && wanted.some(token => text.includes(token))) {
+                    node.click();
+                    return text;
+                  }
+                }
+                return null;
+                """
+            )
+            if clicked:
+                logger.info(f"已点击猎聘发送按钮: {clicked}")
+                return True
+        except Exception as exc:
+            logger.debug(f"猎聘聊天快速点击发送失败: {exc}")
+        return False
 
     def _try_liepin_send_resume_from_chat(self) -> bool:
         """猎聘聊天窗口发送简历 - 点击'发简历'按钮发送平台在线简历"""
@@ -2096,48 +3247,69 @@ class JobApplier:
         def _budget_exceeded() -> bool:
             return (time.time() - started_at) >= max(3.0, budget_seconds)
 
-        # 第一步：精确的CSS选择器
+        self._report_progress("猎聘投递进度: 正在聊天窗口内查找发简历入口")
+
+        self._raise_if_interrupted("猎聘聊天区定向点击发简历按钮")
+        if self._click_liepin_chat_resume_button_fast():
+            self._liepin_micro_pause()
+            dialog_handled = self._handle_liepin_resume_select_dialog()
+            if dialog_handled:
+                return self._wait_for_liepin_resume_delivery_confirmation()
+            return self._wait_for_liepin_resume_delivery_confirmation(4.0)
+
+        # 第一步：先做无等待快速探测，避免多个 selector 顺序吃满 timeout。
         css_selectors = [
             'button[data-selector="send-resume"]',
-            '.btn-send-resume',
-            '.send-resume-btn',
+            ".btn-send-resume",
+            ".send-resume-btn",
             'button[ka="send_resume"]',
             'button[data-selector="send-attachment-resume"]',
             'button[data-selector="send-attach-resume"]',
-            '.send-attachment-resume-btn',
-            '.attachment-resume-btn',
-            '.btn-send-attachment',
-            '.chat-toolbar button',
-            '.chat-input-toolbar button',
-            '.im-chat-toolbar button',
+            ".send-attachment-resume-btn",
+            ".attachment-resume-btn",
+            ".btn-send-attachment",
+            ".chat-toolbar button",
+            ".chat-input-toolbar button",
+            ".im-chat-toolbar button",
             '[class*="toolbar"] button',
-            '.sojob-chat-toolbar button',
-            '.chat-box-ft button',
-            '.resume-send-btn',
+            ".sojob-chat-toolbar button",
+            ".chat-box-ft button",
+            ".resume-send-btn",
         ]
 
-        for selector in css_selectors:
-            self._raise_if_interrupted("猎聘聊天内查找发简历按钮(CSS)")
-            if _budget_exceeded():
-                logger.info("猎聘发简历搜索超时(阶段: CSS)，提前结束")
-                return False
-            try:
-                click = self.browser_actions.run({
-                    "action": "click",
-                    "by": "css",
-                    "selector": selector,
-                    "timeout": 1,
-                })
-                if click.get("ok", False):
-                    logger.info(f"已点击猎聘'发简历'按钮(CSS): {selector}")
-                    self._liepin_micro_pause()
-                    self._handle_liepin_resume_select_dialog()
-                    return True
-            except Exception as e:
-                logger.debug(f"CSS选择器失败 {selector}: {e}")
-                continue
+        self._raise_if_interrupted("猎聘聊天内查找发简历按钮(快速探测)")
+        if self._click_first_visible_element(
+            css_selectors,
+            description="已点击猎聘发简历按钮(CSS)",
+            fallback_timeout=0,
+        ):
+            self._liepin_micro_pause()
+            dialog_handled = self._handle_liepin_resume_select_dialog()
+            if dialog_handled:
+                return self._wait_for_liepin_resume_delivery_confirmation()
+            return self._wait_for_liepin_resume_delivery_confirmation(4.0)
 
-        # 第二步：XPath选择器
+        if _budget_exceeded():
+            logger.info("猎聘发简历搜索超时(阶段: 快速CSS)，提前结束")
+            return False
+
+        # 第二步：文本匹配，优先处理动态 class 场景。
+        self._raise_if_interrupted("猎聘聊天内按文本查找发简历按钮")
+        if self._click_first_visible_text_match(
+            ["发简历", "发送简历", "投简历", "附件简历", "发附件"],
+            description="已通过文本匹配点击猎聘发简历按钮",
+        ):
+            self._liepin_micro_pause()
+            dialog_handled = self._handle_liepin_resume_select_dialog()
+            if dialog_handled:
+                return self._wait_for_liepin_resume_delivery_confirmation()
+            return self._wait_for_liepin_resume_delivery_confirmation(4.0)
+
+        if _budget_exceeded():
+            logger.info("猎聘发简历搜索超时(阶段: 文本匹配)，提前结束")
+            return False
+
+        # 第三步：短等待 XPath/CSS 兜底。
         xpath_selectors = [
             "//button[contains(., '发简历')]",
             "//a[contains(., '发简历')]",
@@ -2160,84 +3332,18 @@ class JobApplier:
             "//*[contains(text(), '简历') and contains(@class, 'toolbar')]",
         ]
 
-        for xpath in xpath_selectors:
-            self._raise_if_interrupted("猎聘聊天内查找发简历按钮(XPath)")
-            if _budget_exceeded():
-                logger.info("猎聘发简历搜索超时(阶段: XPath)，提前结束")
-                return False
-            try:
-                click = self.browser_actions.run({
-                    "action": "click",
-                    "by": "xpath",
-                    "selector": xpath,
-                    "timeout": 1,
-                })
-                if click.get("ok", False):
-                    logger.info(f"已点击猎聘'发简历'按钮(XPath): {xpath}")
-                    self._liepin_micro_pause()
-                    self._handle_liepin_resume_select_dialog()
-                    return True
-            except Exception as e:
-                logger.debug(f"XPath选择器失败 {xpath}: {e}")
-                continue
-
-        # 第三步：遍历所有可点击元素
-        try:
-            clickable_tags = ['button', 'a', 'div', 'span']
-            for tag in clickable_tags:
-                self._raise_if_interrupted("猎聘聊天内遍历可点击元素")
-                if _budget_exceeded():
-                    logger.info("猎聘发简历搜索超时(阶段: 元素遍历)，提前结束")
-                    return False
-                elements = self.browser.driver.find_elements(By.TAG_NAME, tag)
-                for el in elements:
-                    try:
-                        if el.is_displayed() and el.is_enabled():
-                            text = (el.text or "").strip()
-                            if any(token in text for token in ["发简历", "发送简历", "投简历", "附件简历", "发附件"]):
-                                el.click()
-                                logger.info(f"已通过遍历<{tag}>找到并点击'发简历'按钮，文本: {text}")
-                                self._liepin_micro_pause()
-                                self._handle_liepin_resume_select_dialog()
-                                return True
-                    except Exception:
-                        continue
-        except Exception as e:
-            logger.debug(f"遍历元素失败: {e}")
-
-        # 第四步：JavaScript直接查找
-        if _budget_exceeded():
-            logger.info("猎聘发简历搜索超时(阶段: JS)，提前结束")
-            return False
-        try:
-            self._raise_if_interrupted("猎聘聊天内使用JS查找发简历按钮")
-            js_result = self.browser.driver.execute_script("""
-                var buttons = document.querySelectorAll('button, a, div, span');
-                for (var i = 0; i < buttons.length; i++) {
-                    var btn = buttons[i];
-                    var text = btn.innerText || btn.textContent || '';
-                    if (
-                        text.indexOf('发简历') !== -1 ||
-                        text.indexOf('发送简历') !== -1 ||
-                        text.indexOf('投简历') !== -1 ||
-                        text.indexOf('附件简历') !== -1 ||
-                        text.indexOf('发附件') !== -1
-                    ) {
-                        if (btn.offsetParent !== null) {
-                            btn.click();
-                            return text;
-                        }
-                    }
-                }
-                return null;
-            """)
-            if js_result:
-                logger.info(f"已通过JS找到并点击'发简历'按钮，文本: {js_result}")
-                self._liepin_micro_pause()
-                self._handle_liepin_resume_select_dialog()
-                return True
-        except Exception as e:
-            logger.debug(f"JS查找失败: {e}")
+        self._raise_if_interrupted("猎聘聊天内查找发简历按钮(兜底)")
+        combined_selectors = css_selectors[:6] + xpath_selectors
+        if self._click_first_visible_element(
+            combined_selectors,
+            description="已点击猎聘发简历按钮(兜底)",
+            fallback_timeout=1,
+        ):
+            self._liepin_micro_pause()
+            dialog_handled = self._handle_liepin_resume_select_dialog()
+            if dialog_handled:
+                return self._wait_for_liepin_resume_delivery_confirmation()
+            return self._wait_for_liepin_resume_delivery_confirmation(4.0)
 
         logger.warning("未找到猎聘'发简历'按钮")
         return False
@@ -2253,11 +3359,13 @@ class JobApplier:
         def _budget_exceeded() -> bool:
             return (time.time() - started_at) >= max(2.0, budget_seconds)
 
+        self._report_progress("猎聘投递进度: 正在处理简历选择弹窗")
+
         # 快速检测弹窗
         quick_dialog_selectors = [
             '[class*="modal"]',
             '[class*="dialog"]',
-            '.layer-content',
+            ".layer-content",
         ]
 
         dialog_found = False
@@ -2267,13 +3375,8 @@ class JobApplier:
                 logger.info("简历弹窗处理超时(阶段: 弹窗检测)")
                 return False
             try:
-                check = self.browser_actions.run({
-                    "action": "wait",
-                    "by": "css",
-                    "selector": selector,
-                    "timeout": 1,
-                })
-                if check.get("ok", False):
+                elements = self.browser.find_elements_safe(By.CSS_SELECTOR, selector)
+                if any(el.is_displayed() for el in elements):
                     dialog_found = True
                     logger.info(f"检测到弹窗: {selector}")
                     break
@@ -2287,67 +3390,52 @@ class JobApplier:
                 '//button[contains(., "确认投递")]',
                 '//a[contains(., "立即投递")]',
             ]
-            for selector in direct_submit_selectors:
-                self._raise_if_interrupted("猎聘简历弹窗直接投递")
-                if _budget_exceeded():
-                    logger.info("简历弹窗处理超时(阶段: 直接投递按钮)")
-                    return False
-                try:
-                    click = self.browser_actions.run({
-                        "action": "click",
-                        "by": "xpath",
-                        "selector": selector,
-                        "timeout": 1,
-                    })
-                    if click.get("ok", False):
-                        logger.info(f"直接点击投递按钮成功: {selector}")
-                        self._liepin_micro_pause()
-                        return True
-                except Exception:
-                    continue
+            self._raise_if_interrupted("猎聘简历弹窗直接投递")
+            if self._click_first_visible_element(
+                direct_submit_selectors,
+                description="直接点击投递按钮成功",
+                fallback_timeout=1,
+            ):
+                self._liepin_micro_pause()
+                return True
             logger.warning("未检测到简历选择弹窗")
             return False
 
         # 等待弹窗稳定
         time.sleep(random.uniform(0.2, 0.35))
 
+        self._raise_if_interrupted("猎聘简历弹窗快速提交流程")
+        if not _budget_exceeded() and self._complete_liepin_resume_dialog_fast():
+            time.sleep(random.uniform(1.0, 1.4))
+            return self._wait_for_liepin_resume_delivery_confirmation(6.0)
+
         # 1. 选择简历（点击第一个简历的radio按钮）
         resume_radio_selectors = [
             '.resume-item input[type="radio"]',
-            '.resume-item .radio',
+            ".resume-item .radio",
             '.resume-list input[type="radio"]',
             'input[name="resume"]',
             '.dialog-resume-select input[type="radio"]',
             '//input[@type="radio"]',
-            '.radio-input',
+            ".radio-input",
             'input[type="radio"]',
         ]
 
         resume_selected = False
-        for selector in resume_radio_selectors:
-            self._raise_if_interrupted("猎聘简历弹窗选择简历")
-            if _budget_exceeded():
-                logger.info("简历弹窗处理超时(阶段: 简历选择)")
-                break
-            by_type = "xpath" if selector.startswith("//") else "css"
-            try:
-                click = self.browser_actions.run({
-                    "action": "click",
-                    "by": by_type,
-                    "selector": selector,
-                    "timeout": 3,
-                })
-                if click.get("ok", False):
-                    logger.info(f"已选择简历: {selector}")
-                    resume_selected = True
-                    time.sleep(random.uniform(0.5, 1))
-                    break
-            except Exception as e:
-                logger.debug(f"选择简历失败 {selector}: {e}")
-                continue
+        self._raise_if_interrupted("猎聘简历弹窗选择简历")
+        if not _budget_exceeded():
+            resume_selected = self._click_first_visible_element(
+                resume_radio_selectors,
+                description="已选择简历",
+                fallback_timeout=1,
+            )
+            if resume_selected:
+                time.sleep(random.uniform(0.5, 1))
 
         if not resume_selected:
-            logger.info("未手动选择简历，将直接点击确认按钮（网站通常会自动选择第一份）")
+            logger.info(
+                "未手动选择简历，将直接点击确认按钮（网站通常会自动选择第一份）"
+            )
 
         # 2. 点击弹窗中的"确认/投递"按钮
         submit_btn_selectors = [
@@ -2360,79 +3448,106 @@ class JobApplier:
             '[class*="modal"] button[class*="primary"]',
             '[class*="modal"] button[class*="confirm"]',
             '[class*="layer"] button',
-            '.layer-content button',
+            ".layer-content button",
         ]
 
-        for selector in submit_btn_selectors:
-            self._raise_if_interrupted("猎聘简历弹窗确认投递")
-            if _budget_exceeded():
-                logger.info("简历弹窗处理超时(阶段: 投递按钮)")
-                return False
-            by_type = "xpath" if selector.startswith("//") else "css"
-            try:
-                click = self.browser_actions.run({
-                    "action": "click",
-                    "by": by_type,
-                    "selector": selector,
-                    "timeout": 3,
-                })
-                if click.get("ok", False):
-                    logger.info(f"已点击投递按钮: {selector}")
-                    time.sleep(random.uniform(1.5, 2.5))
-                    return True
-            except Exception as e:
-                logger.debug(f"点击投递按钮失败 {selector}: {e}")
-                continue
+        self._raise_if_interrupted("猎聘简历弹窗确认投递")
+        if _budget_exceeded():
+            logger.info("简历弹窗处理超时(阶段: 投递按钮)")
+            return False
+        if self._click_liepin_dialog_primary_action() or self._click_first_visible_text_match(
+            ["立即投递", "确认投递", "投递", "发送简历"],
+            description="已点击投递按钮(文本匹配)",
+        ) or self._click_first_visible_element(
+            submit_btn_selectors,
+            description="已点击投递按钮",
+            fallback_timeout=1,
+        ):
+            time.sleep(random.uniform(1.0, 1.6))
+            return self._wait_for_liepin_resume_delivery_confirmation(6.0)
 
         logger.warning("未能完成简历选择和投递")
         return False
 
-    def _send_greeting(self, job: Dict, greeting: str):
+    def _send_greeting(self, job: Dict, greeting: str) -> bool:
         message = (greeting or "").strip()
+        if self.platform == "boss" and self.boss_use_common_greeting:
+            if self._send_boss_common_greeting():
+                return True
+            logger.warning("BOSS常用语发送失败，回退到输入配置招呼语")
+
         if not message:
-            return
+            return False
 
         try:
+            platform_label = "猎聘" if self.platform == "liepin" else "BOSS"
+            self._report_progress(f"{platform_label}投递进度: 正在聊天窗口内填写招呼语")
             self._raise_if_interrupted("发送招呼语前")
+            if self.platform == "liepin":
+                self._clear_liepin_chat_input()
             type_result = self.browser_actions.run(
                 {
                     "action": "type",
                     "by": "css",
                     "selector": '#chat-input, .chat-input, textarea[placeholder*="输入"], textarea, div[contenteditable="true"]',
                     "text": message,
-                    "timeout": 8,
+                    "timeout": 4,
                 }
             )
-            if not type_result.get("ok", False):
+            typed = type_result.get("ok", False)
+            if not typed:
+                typed = self._type_liepin_chat_greeting_fast(message)
+            if not typed:
                 logger.debug(f"未找到输入框，跳过发送问候语: {job.get('title')}")
-                return
+                return False
 
             self._raise_if_interrupted("发送招呼语后准备点击发送")
             time.sleep(0.5)
-            click_send = self.browser_actions.run(
-                {
-                    "action": "click",
-                    "by": "css",
-                    "selector": ".send-btn, button[type='submit'], .btn-send",
-                    "timeout": 3,
-                }
+            self._report_progress(f"{platform_label}投递进度: 招呼语已填写，准备发送")
+            if self.platform == "liepin" and not self._is_liepin_chat_send_enabled():
+                self._report_progress(f"{platform_label}投递进度: 发送按钮未激活，正在补发输入事件")
+                logger.info("猎聘发送按钮仍未激活，尝试用JS输入事件补发一次")
+                self._type_liepin_chat_greeting_fast(message)
+                time.sleep(0.3)
+            click_send_ok = (
+                self._click_liepin_chat_send_fast()
+                if self.platform == "liepin"
+                else False
             )
-            if not click_send.get("ok", False):
+            if not click_send_ok:
+                click_send = self.browser_actions.run(
+                    {
+                        "action": "click",
+                        "by": "css",
+                        "selector": ".send-btn, button[type='submit'], .btn-send",
+                        "timeout": 2,
+                    }
+                )
+                click_send_ok = click_send.get("ok", False)
+            if not click_send_ok:
                 self._raise_if_interrupted("发送招呼语后回车发送")
                 input_box = self.browser.wait_for_element(
                     By.CSS_SELECTOR,
                     '#chat-input, .chat-input, textarea[placeholder*="输入"], textarea, div[contenteditable="true"]',
-                    timeout=3,
+                    timeout=2,
                 )
                 if input_box:
                     # Fallback for chat UI without visible send button.
                     input_box.send_keys(Keys.ENTER)
+                    click_send_ok = True
 
+            time.sleep(0.3)
+            if self.platform == "liepin" and self._is_liepin_chat_send_enabled():
+                logger.warning("猎聘招呼语发送后按钮仍可点击，可能尚未真正发出")
             logger.debug("已发送AI问候语")
+            return click_send_ok
         except Exception as e:
             logger.debug(f"发送问候语失败: {e}")
+            return False
 
-    def prepare_apply_queue(self, jobs: List[Dict], limit: Optional[int] = None) -> List[Dict]:
+    def prepare_apply_queue(
+        self, jobs: List[Dict], limit: Optional[int] = None
+    ) -> List[Dict]:
         """Build a review-first queue with pre-generated messages."""
         queue = []
         enforce_score = not self.require_confirmation
@@ -2445,12 +3560,21 @@ class JobApplier:
             job_id = job.get("job_id")
             if not job_id:
                 continue
+            company = str(job.get("company") or "").strip()
+            title = str(job.get("title") or "").strip()
+            job_url = str(job.get("url") or "").strip()
             if self.db.is_applied(job_id):
+                continue
+            if company and title and self.db.is_applied_by_company_title(company, title):
+                continue
+            if self.db.has_successful_apply_record(job_url, company, title, job_id):
+                continue
+            if self.db.has_contacted_apply_record(job_url, company, title, job_id):
                 continue
             if enforce_score and self._below_score_threshold(job):
                 continue
 
-            message = self._resolve_greeting(job)
+            message = self._resolve_greeting(job, allow_ai=False)
             queued = dict(job)
             queued["_ai_message"] = message
             queued["_queue_rank"] = idx
@@ -2485,15 +3609,17 @@ class JobApplier:
                 elapsed = time.time() - hourly_start
                 if elapsed < 3600:
                     wait_time = 3600 - elapsed + random.uniform(60, 300)
-                    logger.info(f"小时投递达上限 {hourly_limit}，等待 {wait_time/60:.1f} 分钟...")
-                    
+                    logger.info(
+                        f"小时投递达上限 {hourly_limit}，等待 {wait_time / 60:.1f} 分钟..."
+                    )
+
                     stop_wait_start = time.time()
                     while time.time() - stop_wait_start < wait_time:
                         if self._check_stopped():
                             logger.info("任务已停止，退出等待")
                             return results
                         time.sleep(1)
-                    
+
                 hourly_count = 0
                 hourly_start = time.time()
 
@@ -2505,21 +3631,21 @@ class JobApplier:
             if status == "success":
                 hourly_count += 1
                 wait_time = random.uniform(min_delay, max_delay)
-                
+
                 if random.random() < 0.15:
                     extra_wait = random.uniform(30, 90)
                     wait_time += extra_wait
                     logger.info(f"随机长停顿，额外等待 {extra_wait:.0f} 秒")
-                
+
                 logger.info(f"等待 {wait_time:.1f} 秒后继续...")
-                
+
                 stop_wait_start = time.time()
                 while time.time() - stop_wait_start < wait_time:
                     if self._check_stopped():
                         logger.info("任务已停止，退出等待")
                         return results
                     time.sleep(0.5)
-                    
+
             elif status == "dry_run":
                 time.sleep(random.uniform(0.2, 0.8))
 

@@ -19,7 +19,7 @@ function connectGlobal() {
   }
 
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const wsUrl = `${protocol}//${window.location.host}/ws/logs`
+  const wsUrl = `${protocol}//${window.location.host}${import.meta.env.BASE_URL}ws/logs`
   
   const ws = new WebSocket(wsUrl)
   globalWs = ws
@@ -82,7 +82,11 @@ export function useWebSocket(onStatsUpdate?: (stats: Stats) => void) {
         setWaitingForLogin(false)
       } else if (data.type === 'stats_update') {
         if (onStatsUpdate && data.data) {
-          onStatsUpdate(data.data as Stats)
+          const stats = data.data as Stats
+          if (!stats.waiting_for_login) {
+            setWaitingForLogin(false)
+          }
+          onStatsUpdate(stats)
         }
       }
     }

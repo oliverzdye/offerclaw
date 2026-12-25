@@ -1,4 +1,7 @@
-import { useState, useEffect } from 'react'
+import Choice from '../components/Choice'
+import { useDeliveryConfirm } from '../components/Confirm'
+import { useSearchParams } from 'react-router-dom'
+import { useState, useEffect, useRef } from 'react'
 import {
   Search,
   Filter,
@@ -19,13 +22,18 @@ import { ApplyRecord, PaginatedResponse } from '../types'
 import clsx from 'clsx'
 
 export default function History() {
+  const { dialog, confirmDelivery, checking } = useDeliveryConfirm()
+  const [params] = useSearchParams()
+  const recordRequest = useRef(0)
+  const selectionRequest = useRef(0)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [records, setRecords] = useState<ApplyRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(1)
   const [total, setTotal] = useState(0)
-  const [statusFilter, setStatusFilter] = useState<string>('')
+  const [statusFilter, setStatusFilter] = useState<string>(params.get('status') === 'approved' ? 'approved' : '')
   const [dateFilter, setDateFilter] = useState<string>('')
   const [platformFilter, setPlatformFilter] = useState<string>('')
   const [selectedIds, setSelectedIds] = useState<number[]>([])
@@ -93,6 +101,8 @@ export default function History() {
   }
 
   const fetchRecords = async () => {
+    const request = ++recordRequest.current
+    setLoadFailed(false)
     setLoading(true)
     try {
       const params = new URLSearchParams()
@@ -102,15 +112,23 @@ export default function History() {
       if (dateFilter) params.append('date', dateFilter)
       if (platformFilter) params.append('platform', platformFilter)
 
-      const res = await fetch(`/api/records?${params}`)
+      const res = await fetch(`${import.meta.env.BASE_URL}api/records?${params}`)
+      if (!res.ok) throw new Error()
       const data: PaginatedResponse<ApplyRecord> = await res.json()
+      if (request !== recordRequest.current) return
+      if (page > Math.max(1, data.total_pages)) {
+        setPage(Math.max(1, data.total_pages))
+        return
+      }
       setRecords(data.records)
       setTotal(data.total)
-      setTotalPages(data.total_pages)
+      setTotalPages(Math.max(1, data.total_pages))
     } catch (error) {
-      console.error('Failed to fetch records:', error)
+      if (request !== recordRequest.current) return
+      setLoadFailed(true)
+      setRecords([])
     } finally {
-      setLoading(false)
+      if (request === recordRequest.current) setLoading(false)
     }
   }
 
@@ -119,27 +137,31 @@ export default function History() {
   }, [page, statusFilter, dateFilter, platformFilter])
 
   const fetchAllRetryableIds = async () => {
+    const request = ++selectionRequest.current
     try {
       const params = new URLSearchParams()
       if (dateFilter) params.append('date', dateFilter)
       if (statusFilter) params.append('include_status', statusFilter)
       if (platformFilter) params.append('platform', platformFilter)
-      const res = await fetch(`/api/records_retryable_ids?${params}`)
+      const res = await fetch(`${import.meta.env.BASE_URL}api/records_retryable_ids?${params}`)
       const raw = await res.text()
       const data = parseJsonSafe(raw)
       if (!res.ok || !data) {
         throw new Error(getApiErrorText(data, res.status, '加载可重投列表失败'))
       }
       const ids = ((data.record_ids as number[]) || []) as number[]
+      if (request !== selectionRequest.current) return null
       setAllRetryableTotal(Number(data.total || ids.length))
       return ids
     } catch (error) {
-      setActionError(`加载可重投列表失败: ${(error as Error).message}`)
+      if (request !== selectionRequest.current) return null
+      setActionError("加载可选岗位失败，请重试")
       return []
     }
   }
 
   useEffect(() => {
+    setAllRetryableTotal(0)
     fetchAllRetryableIds()
   }, [statusFilter, dateFilter, platformFilter])
 
@@ -164,11 +186,10 @@ export default function History() {
       return
     }
     const ids = await fetchAllRetryableIds()
-    setSelectedIds(ids)
+    if (ids) setSelectedIds(ids)
   }
 
-  const retryApply = async (ids?: number[]) => {
-    const targetIds = ids && ids.length > 0 ? ids : selectedIds
+  const retryApply = async (targetIds: number[], dry_run: boolean) => {
     if (targetIds.length === 0) {
       setActionError(`请先选择"${selectionScopeText}"记录`)
       return
@@ -177,11 +198,11 @@ export default function History() {
     setActionError('')
     setActionMessage('')
     try {
-      const res = await fetch('/api/records/retry', {
+      const res = await fetch(import.meta.env.BASE_URL + 'api/records/retry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          record_ids: targetIds,
+          record_ids: targetIds, dry_run,
           platform: platformFilter || undefined,
         }),
       })
@@ -191,8 +212,8 @@ export default function History() {
         throw new Error(getApiErrorText(data, res.status, '再次投递请求失败'))
       }
       setActionMessage(String(data.message || `已处理 ${String(data.updated || 0)} 条`))
-      if (!ids) setSelectedIds([])
-      await fetchRecords()
+      setSelectedIds([])
+      await Promise.all([fetchRecords(), fetchAllRetryableIds()])
     } catch (error) {
       setActionError(`再次投递失败: ${(error as Error).message}`)
     } finally {
@@ -253,8 +274,12 @@ export default function History() {
   }
 
   const formatDate = (dateStr: string) => {
-    const date = new Date(dateStr)
+    const normalized = dateStr.includes(' ') ? dateStr.replace(' ', 'T') : dateStr
+    const date = new Date(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(normalized)
+      ? normalized + '+08:00' : normalized)
+    if (Number.isNaN(date.getTime())) return dateStr
     return date.toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -263,12 +288,19 @@ export default function History() {
     })
   }
 
+  const formatScore = (score: number | null | undefined) => {
+    if (score === null || score === undefined || Number.isNaN(Number(score))) return '-'
+    return Number(score).toFixed(1)
+  }
+
   return (
     <div className="space-y-6 animate-fade-in">
+      {dialog}
+      {import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' && <p className="text-sm text-slate-300">此处仅支持查看，请在本地工作台处理记录。</p>}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-[22px] font-semibold text-[var(--text-primary)]" style={{ fontFamily: 'var(--font-display)' }}>
-            投递记录
+            历史记录
           </h1>
         </div>
       </div>
@@ -278,32 +310,19 @@ export default function History() {
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
               <Filter className="w-4 h-4 text-[var(--text-tertiary)]" />
-              <select
-                className="select"
-                style={{ width: 'auto', minWidth: '120px' }}
-                value={statusFilter}
-                onChange={(e) => {
-                  setStatusFilter(e.target.value)
-                  setPage(1)
-                  setSelectedIds([])
-                }}
-              >
-                <option value="">全部状态</option>
-                <option value="success">成功</option>
-                <option value="failed">失败</option>
-                <option value="pending">待处理</option>
-                <option value="approved">已确认待投递</option>
-                <option value="retriable">可重投</option>
-                <option value="rejected">已忽略</option>
-                <option value="skipped">已跳过</option>
-                <option value="dry_run">模拟投递</option>
-              </select>
+              <Choice label="投递状态" value={statusFilter}
+                onChange={value => { setStatusFilter(value); setPage(1); setSelectedIds([]) }}
+                options={[
+                  {value:'', label:'全部状态'}, {value:'success', label:'成功'}, {value:'failed', label:'失败'},
+                  {value:'pending', label:'待确认'}, {value:'approved', label:'已确认待投递'},
+                  {value:'rejected', label:'已忽略'}, {value:'skipped', label:'已跳过'}, {value:'dry_run', label:'模拟投递'},
+                ]} />
             </div>
 
             <div className="flex items-center gap-2">
               <Calendar className="w-4 h-4 text-[var(--text-tertiary)]" />
               <input
-                type="date"
+                type="date" aria-label="投递日期"
                 className="input"
                 style={{ width: 'auto' }}
                 value={dateFilter}
@@ -360,14 +379,14 @@ export default function History() {
           </div>
         </div>
 
-        <div className="flex items-center justify-between py-3 mb-4" style={{ borderBottom: '1px solid var(--border-default)' }}>
+        <div className="flex flex-wrap gap-3 items-center justify-center sm:justify-between py-3 mb-4" style={{ borderBottom: '1px solid var(--border-default)' }}>
           <div className="flex items-center gap-3">
             <span className="text-[13px] px-2.5 py-1 rounded-md font-medium" style={{ color: 'var(--accent-primary)', background: 'var(--accent-primary-light)' }}>
               已选 {selectedIds.length} 条
             </span>
             <button
-              onClick={() => retryApply()}
-              disabled={submitting || selectedIds.length === 0}
+              onClick={() => confirmDelivery(selectedIds, retryApply, setActionError)}
+              disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || submitting || checking || loading || loadFailed || selectedIds.length === 0}
               className="btn btn-primary btn-sm"
             >
               {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
@@ -377,14 +396,14 @@ export default function History() {
           <div className="flex items-center gap-2">
             <button
               onClick={toggleAllCurrentPageSelectable}
-              disabled={submitting || selectableRecords.length === 0}
+              disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || submitting || checking || loading || loadFailed || selectableRecords.length === 0}
               className="btn btn-secondary btn-sm"
             >
               {allPageSelectableChecked ? '取消全选本页' : '全选本页'}
             </button>
             <button
               onClick={toggleAllRetryableGlobal}
-              disabled={submitting || allRetryableTotal === 0}
+              disabled={import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true' || submitting || checking || loading || loadFailed || allRetryableTotal === 0}
               className="btn btn-secondary btn-sm"
             >
               {globalSelectText}
@@ -410,22 +429,25 @@ export default function History() {
             <Loader2 className="w-8 h-8 animate-spin text-[var(--accent-primary)]" />
             <p className="mt-3 text-[13px] text-[var(--text-tertiary)]">加载中...</p>
           </div>
+        ) : loadFailed ? (
+          <div role="alert" className="py-10 text-center">
+            <button className="btn btn-secondary" onClick={fetchRecords}>记录加载失败，点击重试</button>
+          </div>
         ) : records.length === 0 ? (
           <div className="empty-state">
             <Search className="empty-state-icon" />
             <p className="empty-state-title">暂无记录</p>
-            <p className="empty-state-desc">投递记录将显示在这里</p>
           </div>
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="table">
+              <table className="table records-table">
                 <thead>
                   <tr>
                     <th className="w-10">
                       <input
                         type="checkbox"
-                        checked={allPageSelectableChecked}
+                        aria-label="选择本页" checked={allPageSelectableChecked}
                         onChange={toggleAllCurrentPageSelectable}
                         disabled={selectableRecords.length === 0}
                         className="checkbox"
@@ -446,7 +468,7 @@ export default function History() {
                       <td>
                         <input
                           type="checkbox"
-                          checked={selectedIds.includes(record.id)}
+                          aria-label={`选择 ${record.job_title}`} checked={selectedIds.includes(record.id)}
                           disabled={!isSelectableRecord(record)}
                           onChange={() => toggleOne(record)}
                           className="checkbox"
@@ -473,7 +495,7 @@ export default function History() {
                                 style={{ width: `${record.score}%` }}
                               />
                             </div>
-                            <span className="text-[13px] text-[var(--text-secondary)]">{record.score}</span>
+                            <span className="text-[13px] text-[var(--text-secondary)]">{formatScore(record.score)}</span>
                           </div>
                         ) : '-'}
                       </td>
@@ -483,7 +505,7 @@ export default function History() {
                       </td>
                       <td>
                         <button
-                          onClick={() => setSelectedRecord(record)}
+                          aria-label={`查看详情 ${record.job_title}`} onClick={() => setSelectedRecord(record)}
                           className="btn btn-ghost btn-sm"
                         >
                           <Eye className="w-4 h-4" />
@@ -518,11 +540,12 @@ export default function History() {
       </div>
 
       {selectedRecord && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => setSelectedRecord(null)}>
-          <div className="card w-full max-w-lg mx-4 animate-slide-up" onClick={(e) => e.stopPropagation()}>
+        <dialog ref={node => { if (node && !node.open) node.showModal() }} aria-label="投递详情" onCancel={() => setSelectedRecord(null)}
+          className="m-auto w-full max-w-lg bg-transparent text-inherit backdrop:bg-black/60" onClick={() => setSelectedRecord(null)}>
+          <div className="card break-words animate-slide-up" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-[16px] font-semibold text-[var(--text-primary)]">投递详情</h3>
-              <button onClick={() => setSelectedRecord(null)} className="btn btn-ghost btn-sm">
+              <button aria-label="关闭详情" onClick={() => setSelectedRecord(null)} className="btn btn-ghost btn-sm">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -542,7 +565,7 @@ export default function History() {
                 </div>
                 <div>
                   <p className="text-[12px] text-[var(--text-tertiary)]">匹配分</p>
-                  <p className="text-[14px] text-[var(--text-primary)]">{selectedRecord.score ?? '-'}</p>
+                  <p className="text-[14px] text-[var(--text-primary)]">{formatScore(selectedRecord.score)}</p>
                 </div>
               </div>
               <div>
@@ -555,7 +578,7 @@ export default function History() {
               </div>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
     </div>
   )

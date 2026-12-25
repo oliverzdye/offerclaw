@@ -1,0 +1,19 @@
+{$APP_DOMAIN} {
+	route {
+		basic_auth {
+			{$FRIEND_1_EMAIL} {$FRIEND_1_PASSWORD_HASH}
+			{$FRIEND_2_EMAIL} {$FRIEND_2_PASSWORD_HASH}
+		}
+
+		@friend1 vars {http.auth.user.id} {$FRIEND_1_EMAIL}
+		@friend2 vars {http.auth.user.id} {$FRIEND_2_EMAIL}
+
+		reverse_proxy @friend1 friend1:8000 {
+			header_up -Authorization
+		}
+		reverse_proxy @friend2 friend2:8000 {
+			header_up -Authorization
+		}
+		respond "Forbidden" 403
+	}
+}

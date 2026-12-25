@@ -11,6 +11,8 @@ export interface Stats {
   current_platform: 'boss' | 'liepin'
   pending_review_count: number
   current_session_success_count: number
+  resumable_approved_count: number
+  interrupted_task_resumable: boolean
 }
 
 export interface ApplyRecord {
@@ -52,6 +54,7 @@ export interface JobPreset {
   id: string
   name: string
   keywords: string
+  city_name: string
 }
 
 export interface DailyChartItem {

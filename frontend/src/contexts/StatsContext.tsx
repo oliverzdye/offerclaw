@@ -20,6 +20,8 @@ const defaultStats: Stats = {
   current_platform: 'liepin',
   pending_review_count: 0,
   current_session_success_count: 0,
+  resumable_approved_count: 0,
+  interrupted_task_resumable: false,
 }
 
 const StatsContext = createContext<StatsContextType | undefined>(undefined)
@@ -29,7 +31,9 @@ export function StatsProvider({ children }: { children: ReactNode }) {
 
   const refreshStats = async () => {
     try {
-      const res = await fetch('/api/stats')
+      const res = await fetch(import.meta.env.BASE_URL + 'api/stats')
+      if (res.status === 401) return window.location.reload()
+      if (!res.ok) return
       const data = await res.json()
       setStats(data)
     } catch (error) {

@@ -44,7 +44,7 @@ def setup_logging(config: dict):
 
 def run_once(config: dict, debug: bool = False):
     logger.info("=" * 50)
-    logger.info("开始运行BOSS直聘自动投递")
+    logger.info("启动 Dayfold 任务")
     logger.info(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info("=" * 50)
     db = Database()
@@ -162,7 +162,7 @@ def run_scheduled(config: dict):
 
 def main():
     load_dotenv()
-    parser = argparse.ArgumentParser(description='BOSS直聘自动投递工具')
+    parser = argparse.ArgumentParser(description='Dayfold 日常工作台')
     parser.add_argument('--mode', choices=['once', 'scheduled'], default='once',
                         help='运行模式: once(单次) 或 scheduled(定时)')
     parser.add_argument('--config', default='config/config.yaml', help='配置文件路径')

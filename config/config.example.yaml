@@ -10,7 +10,6 @@ anti_detect:
   webgl_spoof: true
 apply:
   ai:
-    api_key: ""
     base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
     enabled: true
     max_message_length: 300
@@ -18,21 +17,34 @@ apply:
     profile_path: config/applicant_profile.json
     temperature: 0.2
   auto_greet: false
-  daily_limit: 5000
+  boss_batch_limit: 5
+  boss_daily_limit: 30
+  boss_delay_between:
+    max: 180
+    min: 90
+  boss_hourly_limit: 10
+  boss_max_consecutive_failures: 2
+  daily_limit: 100
   delay_between:
-    max: 15
-    min: 8
+    max: 120
+    min: 60
   dry_run: false
   greeting: "您好，我对这个职位很感兴趣，欢迎查看我的附件简历。"
-  hourly_limit: 8
+  hourly_limit: 20
   job_timeout_seconds: 420
+  liepin_batch_limit: 10
+  liepin_max_consecutive_failures: 2
   min_score: 40
   require_confirmation: false
   resume_file: ""
+  boss_use_common_greeting: false
+  boss_common_greeting_index: 0
+  boss_select_resume_before_greeting: false
   review_limit: 5
   same_company_limit: 1
 browser:
-  attach_fallback_to_managed: true
+  browser_type: chrome
+  attach_fallback_to_managed: false
   debug_port_scan_range: 10
   headless: false
   implicit_wait_seconds: 1.0
@@ -102,30 +114,27 @@ schedule:
     - "18:00"
 search:
   boss_http_stable_mode: false
+  boss_max_pages_per_run: 3
+  boss_review_first: true
   city: '101010000'
   city_name: 北京
-  default_job_preset_id: job_1
-  fast_fallback_on_security: false
-  job_presets:
-    - id: job_1
-      name: AI产品经理
-      keywords: AI产品经理
-    - id: job_2
-      name: AI产品总监
-      keywords: AI产品总监
-  keywords: AI产品经理
+  default_job_preset_id: ''
+  fast_fallback_on_security: true
+  job_presets: []
+  keywords: ''
   liepin_dialog_timeout_seconds: 7
-  liepin_pause_max: 4
-  liepin_pause_min: 2
+  liepin_pause_max: 10
+  liepin_pause_min: 5
   liepin_refresh_wait_max: 4
   liepin_refresh_wait_min: 2
   liepin_resume_search_timeout_seconds: 9
-  max_pages: 21
+  max_pages: 25
   page_delay:
-    max: 40
-    min: 20
+    max: 90
+    min: 45
   refresh_wait_max: 7
   refresh_wait_min: 4
-  security_verify_retry: 3
+  security_verify_retry: 1
   security_verify_wait_seconds: 180
+  stop_on_security_verification: true
   strict_browser_search: true

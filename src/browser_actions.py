@@ -137,7 +137,7 @@ class BrowserActionExecutor:
 
             if action_name == "snapshot":
                 filename = action.get("filename") or f"snapshot_{int(time.time())}.png"
-                output_dir = action.get("output_dir") or "logs"
+                output_dir = action.get("output_dir") or getattr(self.browser, "storage_dir", "logs")
                 path = filename if os.path.isabs(filename) else os.path.join(output_dir, filename)
                 snapshot_dir = os.path.dirname(path)
                 if snapshot_dir:

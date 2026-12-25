@@ -55,7 +55,7 @@ export default function BrowserActions() {
 
     setRunning(true)
     try {
-      const res = await fetch('/api/browser/actions', {
+      const res = await fetch(import.meta.env.BASE_URL + 'api/browser/actions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

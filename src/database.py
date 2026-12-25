@@ -1,5 +1,7 @@
 import sqlite3
+import json
 import os
+import re
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 import pandas as pd
@@ -8,14 +10,60 @@ from loguru import logger
 
 class Database:
     def __init__(self, db_path: str = "data/jobs.db"):
-        self.db_path = db_path
-        self.apply_records_db_path = os.path.join(os.path.dirname(db_path) or "data", "apply_records.db")
-        db_dir = os.path.dirname(db_path)
+        if os.path.isabs(db_path):
+            resolved_db_path = db_path
+        else:
+            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            resolved_db_path = os.path.join(project_root, db_path)
+
+        self.db_path = resolved_db_path
+        self.apply_records_db_path = os.path.join(
+            os.path.dirname(resolved_db_path) or "data",
+            "apply_records.db",
+        )
+        db_dir = os.path.dirname(resolved_db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         self._init_db()
 
     CONTACTED_STATUSES = {"applied", "chatting"}
+
+    @staticmethod
+    def _extract_job_id_from_url(url: str) -> str:
+        text = str(url or "").strip()
+        if not text:
+            return ""
+        match = re.search(r"/job_detail/([A-Za-z0-9_-]+)\.html", text)
+        if match:
+            return match.group(1)
+        match = re.search(r"/(?:job|a)/(\d+)\.shtml", text)
+        if match:
+            return match.group(1)
+        return ""
+
+    @staticmethod
+    def _normalize_job_url(url: str) -> str:
+        return str(url or "").strip().split("?", 1)[0]
+
+    @staticmethod
+    def _normalize_company_title(company: str, title: str) -> tuple[str, str]:
+        return str(company or "").strip(), str(title or "").strip()
+
+    @staticmethod
+    def _is_contacted_error_message(message: str) -> bool:
+        text = str(message or "").strip()
+        if not text:
+            return False
+        markers = [
+            "已发起聊一聊",
+            "已进入聊天窗口",
+            "猎聘聊天中未确认发送简历",
+            "未检测到发送成功",
+            "已与招聘方沟通",
+            "已打招呼",
+            "已沟通过",
+        ]
+        return any(marker in text for marker in markers)
 
     def _get_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -146,6 +194,42 @@ class Database:
         conn.commit()
         conn.close()
 
+    def get_automation_metrics(self, limit: int = 1000) -> Dict:
+        """Summarize the most recent per-job local automation records."""
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT message FROM apply_logs WHERE action = 'automation_metrics' "
+                "ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 10000)),),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        summary = {
+            "attempts": 0, "success": 0, "failed": 0, "skipped": 0,
+            "manual_review_count": 0, "duplicates_prevented": 0,
+            "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
+        }
+        for row in rows:
+            try:
+                metric = json.loads(row["message"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            summary["attempts"] += 1
+            status = metric.get("status")
+            if status in {"success", "failed", "skipped"}:
+                summary[status] += 1
+            summary["manual_review_count"] += int(bool(metric.get("manual_review")))
+            summary["duplicates_prevented"] += int(bool(metric.get("duplicate_prevented")))
+            for key in ("model_calls", "input_tokens", "output_tokens"):
+                summary[key] += max(0, int(metric.get(key) or 0))
+        total_tokens = summary["input_tokens"] + summary["output_tokens"]
+        summary["tokens_per_success"] = (
+            round(total_tokens / summary["success"], 2) if summary["success"] else None
+        )
+        return summary
+
     def get_job(self, job_id: str) -> Optional[Dict]:
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -215,14 +299,30 @@ class Database:
             return False
         return row['status'] in self.CONTACTED_STATUSES
 
-    def has_successful_apply_record(self, job_url: str = "", company: str = "", title: str = "") -> bool:
+    def has_successful_apply_record(self, job_url: str = "", company: str = "", title: str = "", job_id: str = "") -> bool:
         if not os.path.exists(self.apply_records_db_path):
             return False
         conn = sqlite3.connect(self.apply_records_db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         try:
-            if job_url:
+            normalized_job_id = str(job_id or "").strip() or self._extract_job_id_from_url(job_url)
+            normalized_job_url = self._normalize_job_url(job_url)
+            normalized_company, normalized_title = self._normalize_company_title(company, title)
+
+            if normalized_job_id:
+                cursor.execute(
+                    """
+                    SELECT job_url FROM apply_records
+                    WHERE status = 'success' AND job_url IS NOT NULL AND TRIM(job_url) != ''
+                    """
+                )
+                for row in cursor.fetchall():
+                    existing_job_id = self._extract_job_id_from_url(row["job_url"])
+                    if existing_job_id and existing_job_id == normalized_job_id:
+                        return True
+
+            if normalized_job_url:
                 cursor.execute(
                     """
                     SELECT 1 FROM apply_records
@@ -233,16 +333,78 @@ class Database:
                 )
                 if cursor.fetchone():
                     return True
-            if company and title:
+                cursor.execute(
+                    """
+                    SELECT job_url FROM apply_records
+                    WHERE status = 'success' AND job_url IS NOT NULL AND TRIM(job_url) != ''
+                    """
+                )
+                for row in cursor.fetchall():
+                    if self._normalize_job_url(row["job_url"]) == normalized_job_url:
+                        return True
+            if normalized_company and normalized_title:
                 cursor.execute(
                     """
                     SELECT 1 FROM apply_records
                     WHERE company = ? AND job_title = ? AND status = 'success'
                     LIMIT 1
                     """,
-                    (company.strip(), title.strip()),
+                    (normalized_company, normalized_title),
                 )
                 if cursor.fetchone():
+                    return True
+            return False
+        finally:
+            conn.close()
+
+    def has_contacted_apply_record(
+        self,
+        job_url: str = "",
+        company: str = "",
+        title: str = "",
+        job_id: str = "",
+    ) -> bool:
+        if not os.path.exists(self.apply_records_db_path):
+            return False
+        conn = sqlite3.connect(self.apply_records_db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        try:
+            normalized_job_id = str(job_id or "").strip() or self._extract_job_id_from_url(job_url)
+            normalized_job_url = self._normalize_job_url(job_url)
+            normalized_company, normalized_title = self._normalize_company_title(company, title)
+
+            cursor.execute(
+                """
+                SELECT job_url, company, job_title, status, error_message
+                FROM apply_records
+                WHERE status IN ('success', 'failed')
+                """
+            )
+            for row in cursor.fetchall():
+                if row["status"] == "success":
+                    return_match = False
+                else:
+                    return_match = self._is_contacted_error_message(row["error_message"])
+                    if not return_match:
+                        continue
+
+                existing_url = str(row["job_url"] or "").strip()
+                existing_job_id = self._extract_job_id_from_url(existing_url)
+                existing_company, existing_title = self._normalize_company_title(
+                    row["company"], row["job_title"]
+                )
+
+                if normalized_job_id and existing_job_id and existing_job_id == normalized_job_id:
+                    return True
+                if normalized_job_url and existing_url and self._normalize_job_url(existing_url) == normalized_job_url:
+                    return True
+                if (
+                    normalized_company
+                    and normalized_title
+                    and existing_company == normalized_company
+                    and existing_title == normalized_title
+                ):
                     return True
             return False
         finally:
