@@ -1,11 +1,10 @@
 import argparse
-import importlib.util
 import json
 import os
 import signal
 import sys
 import time
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Set
 from urllib.parse import quote_plus
 
 import yaml
@@ -15,32 +14,23 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from scripts.boss_dedicated_greet import (
+    CITIES,
+    KEYWORDS,
+    RECOMMEND_URL,
+    ContactUnconfirmed,
+    ai_bonus,
+    contact_job,
+    make_filter_config,
+    normalize_job_id,
+    normalize_title,
+    unsupported_mode,
+)
+from src.boss_local_state import BossSecurityStop, stop_kind
 from src.browser import Browser
 from src.database import Database
 from src.job_applier import JobApplier
 from src.job_filter import JobFilter
-
-
-def _load_dedicated_module():
-    module_path = os.path.join(PROJECT_ROOT, "scripts", "boss_dedicated_greet.py")
-    spec = importlib.util.spec_from_file_location("boss_dedicated_greet", module_path)
-    if not spec or not spec.loader:
-        raise RuntimeError(f"无法加载脚本模块: {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_dedicated = _load_dedicated_module()
-KEYWORDS = _dedicated.KEYWORDS
-CITIES = _dedicated.CITIES
-RECOMMEND_URL = _dedicated.RECOMMEND_URL
-ai_bonus = _dedicated.ai_bonus
-already_contacted = _dedicated.already_contacted
-contact_job = _dedicated.contact_job
-make_filter_config = _dedicated.make_filter_config
-normalize_job_id = _dedicated.normalize_job_id
-normalize_title = _dedicated.normalize_title
 
 
 SALARY_PARAM = "407"
@@ -101,29 +91,15 @@ def harvest_jobs_from_page(
     source_label: str,
     max_scroll_rounds: int,
     seen_urls: Set[str],
-) -> Tuple[List[Dict], bool, str]:
+) -> List[Dict]:
     collected: List[Dict] = []
     filter_config = make_filter_config(base_config, city_name, keyword)
     job_filter = JobFilter(filter_config)
     stagnant_rounds = 0
 
     for _ in range(max_scroll_rounds):
-        if applier._detect_access_block():
-            return collected, True, "BOSS风控限制访问"
-        if applier._is_security_verification_page():
-            return collected, True, "触发安全验证"
-
-        try:
-            page_source = browser.get_page_source()
-        except Exception as e:
-            logger.warning(f"读取页面源码失败，尝试重建会话后继续: {e}")
-            if not ensure_session(applier, browser):
-                return collected, True, "浏览器会话失效且重建失败"
-            try:
-                page_source = browser.get_page_source()
-            except Exception as retry_error:
-                logger.warning(f"重建会话后仍无法读取页面源码: {retry_error}")
-                return collected, True, "浏览器会话失效且页面恢复失败"
+        page_source = browser.get_page_source()
+        applier.ensure_boss_access(page_source)
         jobs = applier._parse_job_list(page_source)
         before = len(collected)
 
@@ -153,7 +129,7 @@ def harvest_jobs_from_page(
         applier._scroll_page_smoothly("down", 2)
         time.sleep(1.2)
 
-    return collected, False, ""
+    return collected
 
 
 def collect_search_jobs(
@@ -162,7 +138,7 @@ def collect_search_jobs(
     base_config: dict,
     max_scroll_rounds: int,
     seen_urls: Set[str],
-) -> Tuple[List[Dict], bool, str]:
+) -> List[Dict]:
     collected: List[Dict] = []
 
     for city_name, city_code in CITIES:
@@ -172,10 +148,11 @@ def collect_search_jobs(
                 f"?city={city_code}&query={quote_plus(keyword)}"
             )
             logger.info(f"抓取搜索页: {city_name} / {keyword}")
+            applier.ensure_boss_access()
             browser.open_url(url)
             time.sleep(2)
 
-            jobs, blocked, reason = harvest_jobs_from_page(
+            jobs = harvest_jobs_from_page(
                 applier=applier,
                 browser=browser,
                 base_config=base_config,
@@ -186,10 +163,8 @@ def collect_search_jobs(
                 seen_urls=seen_urls,
             )
             collected.extend(jobs)
-            if blocked:
-                return collected, True, reason
 
-    return collected, False, ""
+    return collected
 
 
 def collect_recommend_jobs(
@@ -198,13 +173,13 @@ def collect_recommend_jobs(
     base_config: dict,
     max_scroll_rounds: int,
     seen_urls: Set[str],
-) -> Tuple[List[Dict], bool, str]:
+) -> List[Dict]:
     logger.info("抓取推荐职位页")
+    applier.ensure_boss_access()
     browser.open_url(RECOMMEND_URL)
     time.sleep(2)
 
-    collected: List[Dict] = []
-    jobs, blocked, reason = harvest_jobs_from_page(
+    return harvest_jobs_from_page(
         applier=applier,
         browser=browser,
         base_config=base_config,
@@ -214,8 +189,6 @@ def collect_recommend_jobs(
         max_scroll_rounds=max_scroll_rounds,
         seen_urls=seen_urls,
     )
-    collected.extend(jobs)
-    return collected, blocked, reason
 
 
 def parse_args() -> argparse.Namespace:
@@ -225,7 +198,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-search-scrolls", type=int, default=18, help="每个搜索页最多下拉轮数")
     parser.add_argument("--max-recommend-scrolls", type=int, default=12, help="推荐页最多下拉轮数")
     parser.add_argument("--login-retry-seconds", type=int, default=30, help="未登录时重试间隔秒数")
-    parser.add_argument("--blocked-retry-seconds", type=int, default=600, help="风控或安全验证后的重试间隔秒数")
+    # Older launchers pass this flag. A security stop always requires a manual restart.
+    parser.add_argument("--blocked-retry-seconds", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--use-user-chrome-profile", action="store_true", help="直接复用用户本机 Chrome 主资料目录")
     parser.add_argument("--chrome-user-data-dir", default="", help="Chrome user-data-dir 路径")
     parser.add_argument("--chrome-profile-directory", default="Default", help="Chrome profile 名称，如 Default / Profile 1")
@@ -258,48 +232,23 @@ def sleep_with_stop(stop_flag: Dict[str, bool], seconds: int) -> None:
         time.sleep(min(1.0, max(0.0, deadline - time.time())))
 
 
-def wait_for_security_clearance(
-    applier: JobApplier,
-    browser: Browser,
-    stop_flag: Dict[str, bool],
-    round_index: int,
-    reason: str,
-    poll_seconds: int = 10,
-) -> None:
-    logger.warning(f"检测到安全验证，暂停自动导航，等待人工处理: {reason}")
-    write_state(
-        {
-            "status": "blocked",
-            "round": round_index,
-            "message": reason or "触发安全验证，等待人工处理",
-        }
-    )
-
-    while True:
-        if stop_flag["stop"]:
-            raise DaemonStopped()
-        try:
-            applier._focus_boss_window()
-            if browser.is_session_alive():
-                if not applier._is_security_verification_page() and not applier._detect_access_block():
-                    logger.info("安全验证已解除，继续常驻任务")
-                    return
-        except Exception as e:
-            logger.debug(f"等待安全验证解除时检查失败: {e}")
-        sleep_with_stop(stop_flag, poll_seconds)
-
-
 def main() -> int:
     args = parse_args()
     config = load_config(args)
+    mode = unsupported_mode(config)
+    if mode:
+        write_state({"status": "stopped", "message": mode})
+        return 2
     browser = Browser(config)
     db = Database()
     applier = JobApplier(config, browser, db)
     keep_browser_open = False
+    round_index = 0
     stop_flag = {"stop": False}
 
     def _handle_stop(_signum, _frame):
         stop_flag["stop"] = True
+        applier.stop()
         logger.warning("收到停止信号，常驻脚本将在当前步骤结束后退出")
 
     signal.signal(signal.SIGTERM, _handle_stop)
@@ -318,7 +267,6 @@ def main() -> int:
             logger.warning("请先在独立 BOSS 浏览器窗口内完成登录，稍后重试")
             sleep_with_stop(stop_flag, args.login_retry_seconds)
 
-        round_index = 0
         while True:
             if stop_flag["stop"]:
                 raise DaemonStopped()
@@ -345,40 +293,20 @@ def main() -> int:
                 continue
 
             seen_urls: Set[str] = set()
-            search_jobs, blocked, reason = collect_search_jobs(
+            search_jobs = collect_search_jobs(
                 applier,
                 browser,
                 config,
                 args.max_search_scrolls,
                 seen_urls,
             )
-            if blocked:
-                wait_for_security_clearance(
-                    applier,
-                    browser,
-                    stop_flag,
-                    round_index,
-                    reason or "搜索阶段触发风控或安全验证",
-                )
-                continue
-
-            recommend_jobs, blocked, reason = collect_recommend_jobs(
+            recommend_jobs = collect_recommend_jobs(
                 applier,
                 browser,
                 config,
                 args.max_recommend_scrolls,
                 seen_urls,
             )
-            if blocked:
-                wait_for_security_clearance(
-                    applier,
-                    browser,
-                    stop_flag,
-                    round_index,
-                    reason or "推荐页阶段触发风控或安全验证",
-                )
-                continue
-
             jobs = search_jobs + recommend_jobs
             jobs.sort(
                 key=lambda item: (
@@ -387,46 +315,46 @@ def main() -> int:
                 )
             )
 
-            contacted = 0
+            summary = {"unconfirmed": 0, "skipped_existing": 0, "skipped_state": 0, "failed": 0}
             for job in jobs:
                 if stop_flag["stop"]:
                     raise DaemonStopped()
-                if contacted >= args.max_contacts_per_round:
+                if summary["unconfirmed"] >= args.max_contacts_per_round:
                     break
-                if already_contacted(db, job):
-                    continue
-                status = contact_job(applier, db, job, {"contacted": 0, "skipped_existing": 0, "skipped_state": 0, "failed": 0, "blocked": False, "security_required": False, "block_reason": ""})
-                if status in {"blocked", "security"}:
-                    wait_for_security_clearance(
-                        applier,
-                        browser,
-                        stop_flag,
-                        round_index,
-                        "投递阶段触发风控或安全验证",
-                    )
-                    break
-                if status == "success":
-                    contacted += 1
+                status = contact_job(applier, db, job, summary)
+                if status == "unconfirmed":
                     write_state(
                         {
                             "status": "running",
                             "round": round_index,
-                            "message": "正在持续沟通岗位",
-                            "contacted_this_round": contacted,
+                            "message": "招呼语发送结果待核实，请查看 BOSS 聊天记录。",
+                            "unconfirmed_this_round": summary["unconfirmed"],
                         }
                     )
                 sleep_with_stop(stop_flag, 2)
 
-            logger.info(f"轮次 {round_index} 完成，新增沟通 {contacted} 个岗位")
+            applier.ensure_boss_access()
+            message = f"本轮完成，{summary['unconfirmed']} 个岗位待核实，{summary['failed']} 个失败。"
+            logger.info(message)
             write_state(
                 {
                     "status": "sleeping",
                     "round": round_index,
-                    "message": f"本轮完成，新增沟通 {contacted} 个岗位",
-                    "contacted_this_round": contacted,
+                    "message": message,
+                    "unconfirmed_this_round": summary["unconfirmed"],
                 }
             )
             sleep_with_stop(stop_flag, max(10, args.sleep_seconds))
+    except (BossSecurityStop, ContactUnconfirmed) as exc:
+        keep_browser_open = True
+        message = f"{str(exc).rstrip('。')}。常驻任务已停止，处理后请手动重新启动。"
+        logger.warning(message)
+        write_state({
+            "status": stop_kind(str(exc)) or "unconfirmed",
+            "round": round_index,
+            "message": message,
+        })
+        return 1
     except DaemonStopped:
         write_state({"status": "stopped", "message": "常驻脚本已停止"})
         logger.info("常驻脚本已停止")

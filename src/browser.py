@@ -2,7 +2,6 @@ import os
 import pickle
 import random
 import re
-import json
 import socket
 import shutil
 import subprocess
@@ -15,7 +14,7 @@ from typing import Optional, Tuple, List
 
 from loguru import logger
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException, TimeoutException
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.edge.options import Options as EdgeOptions
@@ -135,119 +134,6 @@ class Browser:
                 logger.warning(f"清理临时浏览器资料目录失败: {e}")
         self._ephemeral_profile_dir = None
 
-    def _cleanup_profile_locks(self, profile_root: str):
-        lock_files = ["SingletonLock", "SingletonCookie", "SingletonSocket"]
-        for name in lock_files:
-            path = os.path.join(profile_root, name)
-            if os.path.exists(path):
-                try:
-                    os.remove(path)
-                    logger.debug(f"已清理{self._chromium_browser_name()}锁文件: {path}")
-                except Exception as e:
-                    logger.debug(f"清理锁文件失败({path}): {e}")
-
-    def _decorate_profile(
-        self, profile_root: Optional[str], profile_directory: Optional[str]
-    ):
-        if not profile_root:
-            return
-
-        try:
-            self._ensure_clean_exit(profile_root, profile_directory)
-            logger.debug("已装饰浏览器profile，增强反检测能力")
-        except Exception as e:
-            logger.debug(f"装饰profile失败: {e}")
-
-    def _mark_clean_exit_file(self, path: str, nested_key: Optional[str] = None):
-        if not os.path.exists(path):
-            return
-
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-
-            if not isinstance(payload, dict):
-                return
-
-            target = payload
-            if nested_key:
-                target = payload.get(nested_key, {})
-                if not isinstance(target, dict):
-                    target = {}
-                payload[nested_key] = target
-
-            target["exit_type"] = "Normal"
-            target["exited_cleanly"] = True
-
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            logger.debug(f"设置 clean exit 失败({path}): {e}")
-
-    def _ensure_clean_exit(self, profile_root: str, profile_directory: Optional[str]):
-        preferences_path = os.path.join(
-            profile_root, profile_directory or "Default", "Preferences"
-        )
-        local_state_path = os.path.join(profile_root, "Local State")
-        self._mark_clean_exit_file(preferences_path, "profile")
-        self._mark_clean_exit_file(local_state_path, "profile")
-        self._mark_clean_exit_file(local_state_path, "browser")
-
-    def _add_boss_chrome_options(self, options: Options):
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--start-maximized")
-        options.add_argument("--disable-extensions")
-        options.add_argument("--disable-infobars")
-        options.add_argument("--disable-notifications")
-        options.add_argument("--disable-session-crashed-bubble")
-        options.add_argument("--lang=zh-CN")
-
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        options.add_experimental_option("useAutomationExtension", False)
-
-        options.add_argument("--disable-features=VizDisplayCompositor")
-        options.add_argument("--disable-features=IsolateOrigins")
-        options.add_argument("--disable-features=ImprovedCookieControls")
-        options.add_argument("--disable-features=PrivacySandbox")
-
-        options.add_argument("--disable-ipc-flooding-protection")
-        options.add_argument("--disable-renderer-backgrounding")
-        options.add_argument("--disable-backgrounding-occluded-windows")
-        options.add_argument("--disable-background-timer-throttling")
-        options.add_argument("--disable-background-network-throttling")
-
-        options.add_argument("--disable-domain-reliability")
-        options.add_argument("--disable-component-extensions-with-background-pages")
-
-        options.add_argument(
-            "--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls"
-        )
-        options.add_argument("--disable-site-isolation-trials")
-
-        options.add_argument("--disable-features=TranslateUI")
-        options.add_argument("--disable-features=InterestFeedContentSuggestionsUI")
-
-        options.add_argument("--disable-features=AutofillServerCommunication")
-
-        options.add_argument("--disable-features=MediaRouter")
-
-        options.add_argument(
-            "--disable-features=CertificateTransparencyComponentUpdater"
-        )
-
-        options.add_argument("--disable-features=OptimizationHints")
-
-        options.add_argument("--disable-features=CalculateNativeWinOcclusion")
-
-        options.add_argument("--disable-features=MediaFoundation")
-
-        user_agent = self.browser_config.get("user_agent")
-        if user_agent:
-            options.add_argument(f"--user-agent={user_agent}")
-
     def _create_options(
         self,
         profile_root: Optional[str] = None,
@@ -258,11 +144,6 @@ class Browser:
             options.add_argument("--headless=new")
         window_size = self.browser_config.get("window_size", [1920, 1080])
         options.add_argument(f"--window-size={window_size[0]},{window_size[1]}")
-        # Liepin's login page can navigate to about:blank with the BOSS
-        # overrides. Use native Chrome settings and leave page APIs intact.
-        if not self._liepin:
-            self._add_boss_chrome_options(options)
-
         if self.proxy_enabled and self.proxy_host:
             proxy_str = f"{self.proxy_type}://"
             if self.proxy_username and self.proxy_password:
@@ -311,42 +192,6 @@ class Browser:
             options.add_argument("--headless=new")
         window_size = self.browser_config.get("window_size", [1920, 1080])
         options.add_argument(f"--window-size={window_size[0]},{window_size[1]}")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--start-maximized")
-        options.add_argument("--disable-extensions")
-        options.add_argument("--disable-infobars")
-        options.add_argument("--disable-notifications")
-        options.add_argument("--disable-session-crashed-bubble")
-        options.add_argument("--lang=zh-CN")
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        options.add_experimental_option("useAutomationExtension", False)
-        options.add_argument("--disable-features=VizDisplayCompositor")
-        options.add_argument("--disable-features=IsolateOrigins")
-        options.add_argument("--disable-features=ImprovedCookieControls")
-        options.add_argument("--disable-features=PrivacySandbox")
-        options.add_argument("--disable-ipc-flooding-protection")
-        options.add_argument("--disable-renderer-backgrounding")
-        options.add_argument("--disable-backgrounding-occluded-windows")
-        options.add_argument("--disable-background-timer-throttling")
-        options.add_argument("--disable-background-network-throttling")
-        options.add_argument("--disable-domain-reliability")
-        options.add_argument("--disable-component-extensions-with-background-pages")
-        options.add_argument(
-            "--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls"
-        )
-        options.add_argument("--disable-site-isolation-trials")
-        options.add_argument("--disable-features=TranslateUI")
-        options.add_argument("--disable-features=InterestFeedContentSuggestionsUI")
-        options.add_argument("--disable-features=AutofillServerCommunication")
-        options.add_argument("--disable-features=MediaRouter")
-        options.add_argument("--disable-features=CertificateTransparencyComponentUpdater")
-        options.add_argument("--disable-features=OptimizationHints")
-        options.add_argument("--disable-features=CalculateNativeWinOcclusion")
-        options.add_argument("--disable-features=MediaFoundation")
-
         if self.proxy_enabled and self.proxy_host:
             proxy_str = f"{self.proxy_type}://"
             if self.proxy_username and self.proxy_password:
@@ -371,10 +216,6 @@ class Browser:
             )
             if effective_profile_directory:
                 options.add_argument(f"--profile-directory={effective_profile_directory}")
-
-        user_agent = self.browser_config.get("user_agent")
-        if user_agent:
-            options.add_argument(f"--user-agent={user_agent}")
 
         configured_binary = (self.browser_config.get("binary_location") or "").strip()
         if configured_binary:
@@ -428,7 +269,6 @@ class Browser:
     def _start_webdriver(self, options: Options):
         try:
             driver = webdriver.Chrome(options=options)
-            self._inject_stealth_script(driver)
             return driver
         except Exception as selenium_manager_error:
             logger.warning(
@@ -436,13 +276,11 @@ class Browser:
             )
             service = Service(ChromeDriverManager().install())
             driver = webdriver.Chrome(service=service, options=options)
-            self._inject_stealth_script(driver)
             return driver
 
     def _start_edge_webdriver(self, options: EdgeOptions):
         try:
             driver = webdriver.Edge(options=options)
-            self._inject_stealth_script(driver)
             return driver
         except Exception as selenium_manager_error:
             logger.warning(
@@ -450,134 +288,7 @@ class Browser:
             )
             service = EdgeService(EdgeChromiumDriverManager().install())
             driver = webdriver.Edge(service=service, options=options)
-            self._inject_stealth_script(driver)
             return driver
-
-    def _inject_stealth_script(self, driver):
-        if self._liepin:
-            return
-        try:
-            from .stealth_enhanced import STEALTH_SCRIPT_ENHANCED
-
-            driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument",
-                {"source": STEALTH_SCRIPT_ENHANCED},
-            )
-            logger.info("已注入增强版反检测脚本 v2.0")
-        except ImportError:
-            logger.warning("未找到增强版stealth模块，使用内置版本")
-            self._inject_basic_stealth_script(driver)
-        except Exception as e:
-            logger.warning(f"注入增强版反检测脚本失败: {e}，使用内置版本")
-            self._inject_basic_stealth_script(driver)
-
-    def _inject_basic_stealth_script(self, driver):
-        try:
-            stealth_script = """
-            (function() {
-                'use strict';
-                Object.defineProperty(navigator, 'webdriver', {
-                    get: () => undefined,
-                    configurable: true,
-                    enumerable: true
-                });
-                delete navigator.__proto__.webdriver;
-                
-                const fakePlugins = [
-                    { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
-                    { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-                    { name: 'Native Client', filename: 'internal-nacl-plugin' }
-                ];
-                Object.defineProperty(navigator, 'plugins', {
-                    get: () => fakePlugins,
-                    configurable: true
-                });
-                
-                Object.defineProperty(navigator, 'languages', {
-                    get: () => ['zh-CN', 'zh', 'en-US', 'en'],
-                    configurable: true
-                });
-                
-                window.chrome = {
-                    runtime: { connect: function() { return {}; }, sendMessage: function() { return {}; } },
-                    csi: function() { return {}; },
-                    loadTimes: function() { return {}; }
-                };
-                
-                const cdcProps = ['$cdc_asdjflasutopfhvcZLmcfl_', '$cdc_', '$wdc_', '__webdriver_evaluate', '__selenium_evaluate'];
-                cdcProps.forEach(prop => {
-                    try { delete window[prop]; delete document[prop]; } catch (e) {}
-                });
-                
-                window.__stealth_injected = Date.now();
-            })();
-            """
-            driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument", {"source": stealth_script}
-            )
-            logger.debug("已注入基础反检测脚本")
-        except Exception as e:
-            logger.debug(f"注入反检测脚本失败: {e}")
-
-    def _reinject_stealth_if_needed(self):
-        try:
-            if not self.driver:
-                return
-            script = """
-            (function() {
-                if (window.__stealth_reinj_ran) return;
-                window.__stealth_reinj_ran = true;
-
-                try {
-                    Object.defineProperty(navigator, 'webdriver', {
-                        get: () => undefined,
-                        configurable: true,
-                        enumerable: true
-                    });
-
-                    const fakePlugins = [
-                        { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
-                        { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-                        { name: 'Native Client', filename: 'internal-nacl-plugin' }
-                    ];
-                    Object.defineProperty(navigator, 'plugins', {
-                        get: () => fakePlugins,
-                        configurable: true
-                    });
-
-                    window.chrome = {
-                        runtime: { connect: function() { return {}; }, sendMessage: function() { return {}; } },
-                        csi: function() { return {}; },
-                        loadTimes: function() { return {}; }
-                    };
-
-                    const originalQuery = navigator.permissions.query;
-                    navigator.permissions.query = (parameters) => (
-                        ['notifications', 'geolocation', 'midi', 'storage', 'push'].includes(parameters.name)
-                            ? Promise.resolve({ state: Notification.permission === 'granted' ? 'granted' : 'denied', onchange: null })
-                            : originalQuery(parameters)
-                    );
-
-                    Object.defineProperty(navigator, 'connection', {
-                        get: () => ({ effectiveType: '4g', rtt: 50, downlink: 10, saveData: false, onchange: null }),
-                        configurable: true
-                    });
-
-                    Object.defineProperty(navigator, 'hardwareConcurrency', {
-                        get: () => 8, configurable: true
-                    });
-                    Object.defineProperty(navigator, 'deviceMemory', {
-                        get: () => 8, configurable: true
-                    });
-                } catch (e) {}
-            })();
-            """
-            self.driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument", {"source": script}
-            )
-            self.random_delay(0.5, 1)
-        except Exception as e:
-            logger.debug(f"重新注入反检测脚本失败: {e}")
 
     def _is_existing_browser_running(self) -> bool:
         port_from_file = self._read_devtools_active_port()
@@ -694,8 +405,6 @@ class Browser:
         attempts = []
         if self.user_data_dir:
             configured_root = os.path.abspath(os.path.expanduser(self.user_data_dir))
-            if not self._liepin:
-                self._cleanup_profile_locks(configured_root)
             attempts.append(
                 {
                     "label": "配置资料目录",
@@ -708,7 +417,7 @@ class Browser:
         # Let Chrome manage the account lock. A temporary profile would
         # silently discard the login when switching back from manual login.
         temp_root = None
-        if not (self._liepin and self.user_data_dir):
+        if not self.user_data_dir:
             temp_root = tempfile.mkdtemp(prefix=self._profile_prefix())
             attempts.append(
                 {
@@ -737,9 +446,6 @@ class Browser:
                         profile_root=profile_root, profile_directory=profile_directory
                     )
                     self.driver = self._start_webdriver(options)
-
-                if not self._liepin:
-                    self._decorate_profile(profile_root, profile_directory)
 
                 if ephemeral:
                     self._ephemeral_profile_dir = profile_root
@@ -786,22 +492,6 @@ class Browser:
         self.driver.set_page_load_timeout(self.wait_timeout)
         self.driver.implicitly_wait(max(0.0, self.implicit_wait_seconds))
         self._bind_task_window()
-        if self._liepin:
-            logger.info("浏览器初始化完成")
-            return
-        try:
-            self.driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument",
-                {
-                    "source": """
-                        Object.defineProperty(navigator, 'webdriver', {
-                            get: () => undefined
-                        })
-                    """,
-                },
-            )
-        except Exception as e:
-            logger.debug(f"注入反自动化脚本失败（可忽略）: {e}")
         logger.info("浏览器初始化完成")
 
     def _init_safari_driver(self):
@@ -957,18 +647,6 @@ class Browser:
         self._ensure_task_window()
         logger.info(f"正在打开URL: {url}")
 
-        def _is_invalid_target(current: str) -> bool:
-            current_l = (current or "").lower()
-            return (
-                "chrome://" in current_l
-                or "edge://" in current_l
-                or "about:blank" in current_l
-                or "newtab" in current_l
-                or "ntp.msn." in current_l
-                or "start.trafficmanager.net" in current_l
-                or current_l == "data:,"
-            )
-
         if self._liepin:
             # Never replace a login/verification page or restart Chrome on
             # navigation failure. A redirect can briefly report about:blank.
@@ -988,37 +666,29 @@ class Browser:
             self.random_delay(1, 2)
             return
 
-        for attempt in range(2):
+        # A redirect, time-out or blank tab is not permission to navigate twice
+        # or replace the signed-in browser. Leave the window available for checks.
+        try:
+            self.driver.get(url)
+        except TimeoutException:
+            if not self.is_boss_url(self.driver.current_url):
+                raise
+        if self.is_boss_url(url):
             try:
-                self.driver.get(url)
-                time.sleep(3)
-                current_url = self.driver.current_url
-                logger.info(f"当前URL: {current_url}")
-                if _is_invalid_target(current_url):
-                    logger.warning("检测到浏览器启动页拦截，尝试使用 location.replace 温和纠正跳转...")
-                    self.driver.execute_script("window.location.replace(arguments[0]);", url)
-                    time.sleep(4)
-                    current_url = self.driver.current_url
-                    logger.info(f"强制跳转后URL: {current_url}")
-                if _is_invalid_target(current_url):
-                    raise RuntimeError(f"导航后仍停留在无效页面: {current_url}")
-                self._bind_task_window()
-                self._reinject_stealth_if_needed()
-                break
-            except Exception as e:
-                if attempt == 0:
-                    logger.warning(f"打开URL失败，尝试重建浏览器会话: {e}")
-                    try:
-                        self.close()
-                    except Exception:
-                        pass
-                    if not self.ensure_session():
-                        raise RuntimeError("浏览器会话重建失败")
-                    continue
-                logger.error(f"打开URL失败: {e}")
-                raise RuntimeError(f"打开URL失败: {e}")
-
+                WebDriverWait(self.driver, min(self.wait_timeout, 5)).until(
+                    lambda driver: self.is_boss_url(driver.current_url)
+                )
+            except TimeoutException as exc:
+                raise RuntimeError("BS 页面未能打开，请在浏览器中检查页面") from exc
+        self._bind_task_window()
         self.random_delay(1, 2)
+
+    @staticmethod
+    def is_boss_url(url: str) -> bool:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        return (parsed.scheme == "https" and not parsed.username and not parsed.password
+                and (host == "zhipin.com" or host.endswith(".zhipin.com")))
 
     def save_cookies(self):
         if not self.is_session_alive():
@@ -1280,14 +950,26 @@ class Browser:
             return None
 
     def wait_for_clickable(
-        self, by: By, value: str, timeout: int = None
+        self, by: By, value: str, timeout: int = None, *, unique: bool = False
     ) -> Optional[object]:
         self._ensure_task_window()
-        timeout = timeout or self.wait_timeout
+
+        def single_visible(driver):
+            # A hidden mobile/desktop duplicate may precede the live control.
+            # Never guess between two visible candidates.
+            try:
+                candidates = [
+                    el for el in driver.find_elements(by, value)
+                    if el.is_displayed() and el.is_enabled()
+                    and el.get_attribute("aria-disabled") != "true"
+                ]
+            except StaleElementReferenceException:
+                return False
+            return candidates[0] if len(candidates) == 1 else False
+
         try:
-            wait = WebDriverWait(self.driver, timeout)
-            element = wait.until(EC.element_to_be_clickable((by, value)))
-            return element
+            wait = WebDriverWait(self.driver, timeout or self.wait_timeout)
+            return wait.until(single_visible if unique else EC.element_to_be_clickable((by, value)))
         except TimeoutException:
             return None
 

@@ -89,12 +89,22 @@ def start_agent(args: argparse.Namespace) -> int:
         print(f"常驻代理已在运行，PID={pid}")
         return 0
 
+    # Only start needs the automation dependencies. Stop/status must still work
+    # when packages or the local config are unavailable.
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from scripts.boss_resident_daemon import load_config, unsupported_mode
+
+    mode = unsupported_mode(load_config(args))
+    if mode:
+        print(mode)
+        return 2
+
     if args.prepare_login:
         launch_login_window()
     if args.prepare_current_chrome:
         prepare_current_chrome(args)
 
-    log_handle = open(LOG_FILE, "a", encoding="utf-8")
     cmd = [
         sys.executable,
         str(DAEMON_SCRIPT),
@@ -108,8 +118,6 @@ def start_agent(args: argparse.Namespace) -> int:
         str(args.max_recommend_scrolls),
         "--login-retry-seconds",
         str(args.login_retry_seconds),
-        "--blocked-retry-seconds",
-        str(args.blocked_retry_seconds),
         "--remote-debugging-port",
         str(args.remote_debugging_port),
     ]
@@ -123,13 +131,14 @@ def start_agent(args: argparse.Namespace) -> int:
                 args.chrome_profile_directory,
             ]
         )
-    process = subprocess.Popen(
-        cmd,
-        cwd=str(PROJECT_ROOT),
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    with open(LOG_FILE, "a", encoding="utf-8") as log_handle:
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     PID_FILE.write_text(str(process.pid), encoding="utf-8")
     print(f"常驻代理已启动，PID={process.pid}")
     print(f"日志文件: {LOG_FILE}")
@@ -220,7 +229,6 @@ def parse_args() -> argparse.Namespace:
     start.add_argument("--max-search-scrolls", type=int, default=24)
     start.add_argument("--max-recommend-scrolls", type=int, default=18)
     start.add_argument("--login-retry-seconds", type=int, default=30)
-    start.add_argument("--blocked-retry-seconds", type=int, default=600)
     start.set_defaults(func=start_agent)
 
     stop = subparsers.add_parser("stop", help="停止常驻代理")

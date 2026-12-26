@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from src.browser import Browser
@@ -211,13 +212,15 @@ class LiepinLoginTests(unittest.TestCase):
             self.assertEqual(bg.user_data_dir, login.user_data_dir)
             self.assertTrue(bg.browser_config["headless"])
             self.assertFalse(login.browser_config["headless"])
-            with patch.object(bg, "_cleanup_profile_locks") as cleanup, patch.object(
-                bg, "_start_webdriver", side_effect=RuntimeError("profile in use")
-            ) as start:
+            lock = Path(bg.user_data_dir) / "SingletonLock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_bytes(b"existing browser")
+            with patch.object(bg, "_start_webdriver", side_effect=RuntimeError("profile in use")) as start:
                 with self.assertRaises(RuntimeError):
                     bg._init_managed_driver()
                 start.assert_called_once()
-                cleanup.assert_not_called()
+                self.assertIn(f"--user-data-dir={bg.user_data_dir}", start.call_args.args[0].arguments)
+                self.assertEqual(lock.read_bytes(), b"existing browser")
 
     def test_disconnected_browser_stops_before_entry_and_never_replays_a_click(self):
         from selenium.common.exceptions import InvalidSessionIdException

@@ -30,7 +30,6 @@ from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import yaml
-from selenium.webdriver.common.by import By
 
 os.environ["WDM_LOCAL"] = "1"
 
@@ -48,6 +47,7 @@ try:
         ACTION_UNCONFIRMED, CHAT_NOT_READY, DELIVERY_HINTS, RESUME_UNCONFIRMED, LiepinDeliveryPaused, delivery_config,
         liepin_search_url, public_search_config,
     )
+    from src import boss_local_state as boss
     from src.browser import Browser
     from src.database import Database
     from src.job_filter import JobFilter
@@ -211,6 +211,13 @@ def init_db():
         cursor.execute("""UPDATE apply_records SET status='unconfirmed'
                           WHERE status='failed' AND error_message IN (?, ?)""",
                        (RESUME_UNCONFIRMED, ACTION_UNCONFIRMED))
+        # Earlier BS clients marked an uncertain chat/upload as a retryable failure.
+        legacy = boss.LEGACY_UNCONFIRMED
+        placeholders = ",".join("?" for _ in legacy)
+        cursor.execute(f"""UPDATE apply_records SET status='unconfirmed'
+                           WHERE status='failed' AND error_message IN ({placeholders})
+                           AND (LOWER(job_url) LIKE 'https://%.zhipin.com/%'
+                                OR LOWER(job_url) LIKE 'https://zhipin.com/%')""", legacy)
     # A completed delivery must never be reclassified as an approval on restart.
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS task_sessions (
@@ -651,6 +658,7 @@ def configure_boss_chrome_session(config: dict):
     """Use one persistent Chrome profile for BOSS manual login and normal delivery."""
     browser_cfg = config.setdefault("browser", {})
     browser_cfg["browser_type"] = "chrome"
+    browser_cfg["headless"] = False
     browser_cfg["use_existing_browser"] = False
     browser_cfg["attach_fallback_to_managed"] = False
     browser_cfg["user_data_dir"] = str(workspace().root / "boss_chrome_profile")
@@ -664,32 +672,28 @@ def _run_boss_check_sync(payload: BossCheckPayload) -> dict:
     browser = Browser(config)
     try:
         browser.init_driver()
-        browser.open_url(payload.job_url or "https://www.zhipin.com/")
-        time.sleep(4)
         # Session inspection does not need filters, AI clients, or database setup.
         applier = JobApplier.__new__(JobApplier)
         applier.platform = "boss"
         applier.browser = browser
+        try:
+            applier.ensure_boss_access(allow_login=True)
+        except boss.BossSecurityStop as exc:
+            return {"success": False, "status": boss.stop_kind(str(exc)), "message": str(exc)}
+        browser.open_url(payload.job_url or "https://www.zhipin.com/")
+        time.sleep(4)
         result = applier.inspect_boss_page()
         if result["blocked"]:
-            result["message"] = "暂时无法访问 BS，请在浏览器中确认账号状态后再试"
+            status, message = "blocked", boss.BLOCKED
         elif result["security_required"]:
-            result["message"] = "检测到 BS 安全验证，请在 Chrome 中手动完成后再启动任务"
+            status, message = "verification", "请在 BS 手动完成安全验证后再检查登录。"
         elif not result["logged_in"]:
-            result["message"] = "请启动 BS 任务并在 Chrome 中登录"
+            status, message = "login_required", "请启动 BS 任务并在浏览器中登录。"
         elif payload.job_url and not result["chat_button_found"]:
-            result["message"] = "登录态正常，但当前详情页未找到沟通按钮"
-        elif payload.job_url:
-            result["message"] = "登录态正常，已找到沟通按钮；本次仅检测，未发送消息"
+            status, message = "unavailable", "已登录 BS，请在职位原文中确认能否沟通。"
         else:
-            result["message"] = "BS 登录状态正常，本次检查未发送消息"
-        ready = bool(
-            result["logged_in"]
-            and not result["security_required"]
-            and not result["blocked"]
-            and (not payload.job_url or result["chat_button_found"])
-        )
-        return {"success": ready, "message": result["message"]}
+            status, message = "ready", "BS 登录状态正常，本次检查未发送消息。"
+        return {"success": status == "ready", "status": status, "message": message}
     finally:
         try:
             browser.close()
@@ -1134,7 +1138,7 @@ async def check_boss_session(payload: BossCheckPayload):
     workspace().state["checking_browser"] = True
     try:
         result = await asyncio.to_thread(_run_boss_check_sync, payload)
-        return {"success": result["success"], "message": result["message"]}
+        return {key: result[key] for key in ("success", "status", "message")}
     except Exception:
         logger.exception("登录检测失败")
         raise HTTPException(503, "无法打开浏览器，请关闭正在使用的浏览器窗口后重试")
@@ -1154,6 +1158,13 @@ def public_record(row):
         hint = DELIVERY_HINTS.get(reason)
         if hint:
             record["failure_hint"] = hint
+    if REAL_APPLY_AVAILABLE and record_platform(record) == "boss":
+        if record.get("status") == "unconfirmed":
+            record["failure_hint"] = boss.UNCONFIRMED
+        elif record.get("status") == "failed" and (
+            reason in (boss.NO_BUTTON, boss.MISSING_RESUME) or boss.stop_kind(reason or "")
+        ):
+            record["failure_hint"] = boss_failure_hint(reason)
     record.pop("source", None)
     record.pop("session_id", None)
     if not record_platform(record):
@@ -1722,6 +1733,9 @@ async def confirm_login():
         or str(workspace().state.get("resume_phase") or "").strip()
         or "running"
     )
+    if workspace().state["current_platform"] == "boss":
+        await set_task_phase("authenticating", "正在重新检查 BS 状态")
+        return {"success": True, "message": "正在重新检查 BS 状态"}
     await set_task_phase(restore_phase, "登录已确认，任务继续执行")
     await broadcast_log("系统", "用户已确认登录成功")
     return {"success": True, "message": "登录已确认"}
@@ -1780,6 +1794,7 @@ def is_security_verification_reason(reason: str) -> bool:
             "限制访问",
             "账户存在异常行为",
             "已暂时被禁止使用",
+            boss.LOGIN,
         )
     )
 
@@ -1890,8 +1905,17 @@ async def stop_platform_task_for_security(platform: str, reason: str):
     batch = workspace().state.get("last_batch")
     resumable = not batch or bool(get_records_by_session_and_status(batch, "approved", 1))
     workspace().state["interrupted_task_resumable"] = resumable
-    next_step = "恢复任务" if resumable else "到投递记录中重试"
-    message = f"{platform_name} 要求安全验证，请在浏览器中完成验证后{next_step}"
+    if platform == "boss":
+        kind = boss.stop_kind(reason)
+        message = {"blocked": boss.BLOCKED, "login_required": boss.LOGIN}.get(
+            kind, "请先在 BS 完成安全验证。"
+        )
+        if reason == "cleared":
+            message = "当前页面已不再提示安全验证，本轮已结束。"
+        message += "请核对投递记录后再恢复任务。" if resumable else "请查看投递记录。"
+    else:
+        next_step = "恢复任务" if resumable else "到投递记录中重试"
+        message = f"{platform_name} 要求安全验证，请在浏览器中完成验证后{next_step}"
     await set_task_phase("interrupted", message, platform)
     await broadcast_log("系统", message, "error")
 
@@ -1962,8 +1986,18 @@ def get_apply_skip_reason(applier) -> str:
     return reason or "未记录具体跳过原因"
 
 
+def boss_failure_hint(reason):
+    if reason == boss.MISSING_RESUME:
+        return boss.MISSING_RESUME
+    kind = boss.stop_kind(reason or "")
+    return {"verification": boss.VERIFY, "blocked": boss.BLOCKED, "login_required": boss.LOGIN}.get(
+        kind, "请在 BS 职位原文中确认是否可以沟通。" if reason == boss.NO_BUTTON
+        else "请在 BS 检查登录状态和职位信息。"
+    )
+
+
 def delivery_failure_message(platform, company, title, reason):
-    hint = DELIVERY_HINTS.get(reason) if platform == "liepin" else None
+    hint = DELIVERY_HINTS.get(reason) if platform == "liepin" else boss_failure_hint(reason)
     return f"投递未完成 {job_label(company, title)}。{hint or '请核对平台状态后再重试。'}"
 
 
@@ -2080,7 +2114,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
             async def record_unconfirmed(record_id, applier, company, title):
                 reason = get_apply_failure_reason(applier)
                 update_apply_record_status(record_id, "unconfirmed", reason)
-                await broadcast_log("投递", f"待核实 {job_label(company, title)}。请在 LP 核对投递记录，系统不会重复发送。", "warning")
+                hint = boss.UNCONFIRMED if platform == "boss" else "请在 LP 核对投递记录，系统不会重复发送。"
+                await broadcast_log("投递", f"待核实 {job_label(company, title)}。{hint}", "warning")
 
             async def finish_delivery():
                 pending = get_pending_review_count()
@@ -2092,16 +2127,15 @@ async def run_apply_task(config: TaskConfig, batch=None):
                 await set_task_phase("review_pending" if pending else "completed", summary, platform)
                 await broadcast_log("投递", summary, "warning" if outcomes["failed"] or outcomes["unconfirmed"] else "info")
 
-            async def wait_for_login(applier, next_phase, login_panel_opened=False) -> bool:
+            async def wait_for_login(applier, next_phase, *, verification=False) -> bool:
                 state = workspace().state
                 state.update(phase_after_login=next_phase, waiting_for_login=True, login_confirmed=False)
-                message = f"请在浏览器中登录 {platform_name}"
-                await set_task_phase("waiting_login", message, platform)
+                message = boss.VERIFY if verification else f"请在浏览器中登录 {platform_name}"
+                await set_task_phase("waiting_verification" if verification else "waiting_login", message, platform)
                 await broadcast_log("系统", message, "warning")
-                if login_panel_opened:
-                    await broadcast_log("系统", "已自动打开 BS 登录面板，请直接扫码或完成登录验证")
-                hint = ("登录后将自动继续，也可点击「已登录，继续」" if platform == "liepin"
-                        else "完成登录或扫码验证后，请点击「已登录，继续」")
+                hint = ("请在 5 分钟内完成验证后点击「已完成验证」，本轮结束后可手动恢复。" if verification
+                        else "登录后将自动继续，也可点击「已登录，继续」" if platform == "liepin"
+                        else "完成登录后，请点击「已登录，继续」")
                 await broadcast_log("系统", hint, "warning")
                 await workspace().manager.broadcast(
                     json.dumps({"type": "login_required", "data": {"message": message}})
@@ -2112,7 +2146,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         if not state["task_running"]:
                             return False
                         if state["login_confirmed"]:
-                            await broadcast_log("系统", "已收到手动确认登录，继续执行", "success")
+                            if platform == "liepin":
+                                await broadcast_log("系统", "已收到手动确认登录，继续执行", "success")
                             return True
                         if platform == "liepin" and elapsed % 3 == 0:
                             if await asyncio.to_thread(applier.liepin_logged_in):
@@ -2125,9 +2160,45 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     state["waiting_for_login"] = False
                     await workspace().manager.broadcast(json.dumps({"type": "login_resolved"}))
 
+                if verification:
+                    return False
                 await broadcast_log("系统", "登录等待超时，请重新启动任务", "warning")
                 await set_task_phase("stopped", "登录等待超时，任务已停止", platform)
                 return False
+
+            async def prepare_boss(applier, next_phase):
+                # The dedicated profile is shared only by this workspace. Never
+                # treat a confirmation button or an avatar in a job card as login.
+                browser = applier.browser
+                await asyncio.to_thread(applier.ensure_boss_access, allow_login=True)
+                if not Browser.is_boss_url(await asyncio.to_thread(browser.get_current_url)):
+                    await asyncio.to_thread(browser.open_url, boss_home_url)
+                    await asyncio.sleep(4)
+                if not await asyncio.to_thread(applier.boss_logged_in):
+                    if not await wait_for_login(applier, next_phase):
+                        return False
+                    if not await asyncio.to_thread(applier.boss_logged_in):
+                        raise boss.BossSecurityStop(boss.LOGIN)
+                await set_task_phase(next_phase, "已确认 BS 登录状态", platform)
+                return True
+
+            async def handle_security_stop(reason):
+                # Keep the original page visible. While waiting, only the user's
+                # acknowledgement or cancellation can advance this task.
+                state = workspace().state
+                applier = state.get("current_applier")
+                if (platform == "boss" and boss.stop_kind(reason) == "verification"
+                        and applier is not None and state.get("current_browser") is not None):
+                    if await wait_for_login(applier, "interrupted", verification=True):
+                        try:
+                            reason = "cleared" if await asyncio.to_thread(applier.boss_logged_in) else boss.LOGIN
+                        except boss.BossSecurityStop as exc:
+                            reason = str(exc)
+                        except Exception:
+                            reason = boss.LOGIN
+                    if not state["task_running"]:
+                        return
+                await stop_platform_task_for_security(platform, reason)
 
             async def prepare_delivery(full_config, db, url, next_phase):
                 async def open_session(visible=False):
@@ -2253,25 +2324,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     )
                     workspace().state["current_applier"] = applier
 
-                    if boss_attach_existing_mode:
-                        await broadcast_log(
-                            "系统",
-                            "正在打开招聘平台",
-                        )
-                    else:
-                        await broadcast_log("系统", f"正在打开 {platform_name}...")
-
-                    if not browser.is_session_alive():
-                        await broadcast_log(
-                            "系统", "浏览器会话已失效，请重新启动任务", "error"
-                        )
-                        browser.close()
-                        workspace().state["task_running"] = False
+                    if not config.dry_run and not await prepare_boss(applier, "applying_approved"):
                         return
-
-                    if not boss_attach_existing_mode:
-                        await asyncio.to_thread(browser.open_url, boss_home_url)
-                        await asyncio.sleep(4)
 
                 platform_policy = get_platform_apply_policy(full_config, platform)
                 batch_processed = 0
@@ -2341,6 +2395,9 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         )
                     elif status == "unconfirmed":
                         await record_unconfirmed(rid, applier, company, title)
+                        if platform == "boss" and boss.stop_kind(get_apply_failure_reason(applier)):
+                            await handle_security_stop(get_apply_failure_reason(applier))
+                            return
                     elif status in {"skipped", "dry_run"}:
                         skip_reason = (
                             get_apply_skip_reason(applier)
@@ -2353,6 +2410,10 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         await report_skipped_job(company, title, status, skip_reason)
                     else:
                         failure_reason = get_apply_failure_reason(applier)
+                        if platform == "boss" and boss.stop_kind(failure_reason):
+                            # No click occurred. Keep this approval for an explicit restart.
+                            await handle_security_stop(failure_reason)
+                            return
                         update_apply_record_status(rid, "failed", failure_reason)
                         await broadcast_log(
                             "投递",
@@ -2387,10 +2448,9 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         if not await wait_for_next_platform_apply(platform_policy):
                             break
 
-                browser.close()
                 if batch_stop_reason:
                     if security_stop:
-                        await stop_platform_task_for_security(platform, batch_stop_reason)
+                        await handle_security_stop(batch_stop_reason)
                     else:
                         await set_task_phase("completed", batch_stop_reason, platform)
                         await broadcast_log("系统", batch_stop_reason, "warning")
@@ -2479,9 +2539,6 @@ async def run_apply_task(config: TaskConfig, batch=None):
                 browser_cfg["browser_type"] = "chrome"
                 browser_cfg["use_existing_browser"] = False
                 browser_cfg["user_data_dir"] = str(workspace().root / "chrome_profile")
-            boss_attach_existing_mode = platform == "boss" and bool(
-                browser_cfg.get("use_existing_browser", False)
-            )
             require_confirmation = bool(
                 full_config.get("apply", {}).get("require_confirmation", True)
             )
@@ -2610,19 +2667,13 @@ async def run_apply_task(config: TaskConfig, batch=None):
                                 applier.search_jobs, page, False
                             )
                             loaded_pages += 1
-                        except RuntimeError as e:
-                            await broadcast_log(
-                                "搜索", f"第 {page} 页搜索中止，请检查登录状态", "warning"
-                            )
-                            if is_security_verification_reason(str(e)):
+                        except Exception as e:
+                            if isinstance(e, boss.BossSecurityStop) or is_security_verification_reason(str(e)):
                                 await stop_platform_task_for_security(platform, str(e))
                                 return
-                            jobs = []
-                        except Exception as e:
-                            await broadcast_log(
-                                "搜索", f"第 {page} 页加载失败，请检查网络", "error"
-                            )
-                            jobs = []
+                            interrupted_reason = f"BS 第 {page} 页未能打开，请检查网络与登录状态后恢复任务。"
+                            await broadcast_log("搜索", interrupted_reason, "warning")
+                            return
                         if not jobs:
                             await broadcast_log(
                                 "搜索",
@@ -2696,327 +2747,14 @@ async def run_apply_task(config: TaskConfig, batch=None):
             )
             workspace().state["current_applier"] = applier
 
-            if platform == "boss":
-                if boss_attach_existing_mode:
-                    await broadcast_log(
-                        "系统",
-                        "请在已打开的浏览器窗口中完成登录",
-                    )
-                else:
-                    await broadcast_log("系统", f"正在打开 {platform_name} 登录页面...")
-                await set_task_phase(
-                    "authenticating", f"正在准备登录 {platform_name}", platform
-                )
-
-            if not browser.is_session_alive():
-                await broadcast_log("系统", "浏览器会话已失效，请重新启动任务", "error")
-                try:
-                    browser.close()
-                except:
-                    pass
-                workspace().state["task_running"] = False
-                return
-
-            def open_boss_login_panel() -> bool:
-                if platform != "boss":
-                    return False
-                if boss_attach_existing_mode:
-                    return False
-                browser_type = str(
-                    full_config.get("browser", {}).get("browser_type") or ""
-                ).strip().lower()
-                if browser_type not in {"safari", "edge", "chrome"} or not browser.is_session_alive():
-                    return False
-                login_panel_markers = [
-                    "qrcode-login",
-                    "login-dialog",
-                    "login-box",
-                    "login-container",
-                    "扫码登录",
-                    "二维码登录",
-                ]
-                qr_tab_texts = ["扫码登录", "二维码登录", "扫码", "二维码"]
-
-                def page_text() -> str:
-                    try:
-                        return (
-                            browser.execute_script(
-                                "return document.body ? (document.body.innerText || '') : '';"
-                            )
-                            or ""
-                        )
-                    except Exception:
-                        return ""
-
-                def panel_is_open() -> bool:
-                    try:
-                        source = (browser.get_page_source() or "").lower()
-                    except Exception:
-                        source = ""
-                    text = page_text()
-                    return any(marker.lower() in source for marker in login_panel_markers) or any(
-                        marker in text for marker in ["扫码登录", "二维码登录", "请输入手机号", "短信验证码"]
-                    )
-
-                def click_by_xpath(xpath: str) -> bool:
-                    try:
-                        elements = browser.find_elements_safe(By.XPATH, xpath)
-                    except Exception:
-                        elements = []
-                    for element in elements:
-                        try:
-                            if not element.is_displayed():
-                                continue
-                        except Exception:
-                            continue
-                        try:
-                            browser.human_click(element)
-                            return True
-                        except Exception:
-                            try:
-                                browser.execute_script("arguments[0].click();", element)
-                                return True
-                            except Exception:
-                                continue
-                    return False
-
-                def click_login_trigger() -> bool:
-                    xpaths = [
-                        "//*[self::a or self::button][contains(@href,'login') or contains(@href,'passport')]",
-                        "//*[self::a or self::button or self::span or self::div][contains(normalize-space(.), '登录/注册')]",
-                        "//*[self::a or self::button or self::span or self::div][normalize-space(.)='登录']",
-                        "//*[self::a or self::button or self::span or self::div][contains(normalize-space(.), '立即登录')]",
-                    ]
-                    for xpath in xpaths:
-                        if click_by_xpath(xpath):
-                            return True
-                    try:
-                        return bool(
-                            browser.execute_script(
-                                """
-                                const normalize = (value) => (value || '').replace(/\\s+/g, '').trim();
-                                const selectors = [
-                                  'a[href*="login"]',
-                                  'a[href*="passport"]',
-                                  '.btn-sign',
-                                  '.btn-login',
-                                  '.header-login-btn'
-                                ];
-                                for (const selector of selectors) {
-                                  const node = document.querySelector(selector);
-                                  if (node) {
-                                    node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                                    return true;
-                                  }
-                                }
-                                const allNodes = Array.from(document.querySelectorAll('a,button,span,div'));
-                                const target = allNodes.find((node) => {
-                                  const text = normalize(node.innerText || node.textContent || '');
-                                  return text.includes('登录/注册') || text === '登录' || text.includes('立即登录');
-                                });
-                                if (target) {
-                                  target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                                  return true;
-                                }
-                                return false;
-                                """
-                            )
-                        )
-                    except Exception:
-                        return False
-
-                def click_qr_tab() -> bool:
-                    for text in qr_tab_texts:
-                        if click_by_xpath(
-                            f"//*[self::a or self::button or self::span or self::div][contains(normalize-space(.), '{text}')]"
-                        ):
-                            return True
-                    try:
-                        return bool(
-                            browser.execute_script(
-                                """
-                                const normalize = (value) => (value || '').replace(/\\s+/g, '').trim();
-                                const allNodes = Array.from(document.querySelectorAll('a,button,span,div,li'));
-                                const target = allNodes.find((node) => {
-                                  const text = normalize(node.innerText || node.textContent || '');
-                                  return text.includes('扫码登录') || text.includes('二维码登录') || text === '扫码' || text === '二维码';
-                                });
-                                if (target) {
-                                  target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                                  return true;
-                                }
-                                return false;
-                                """
-                            )
-                        )
-                    except Exception:
-                        return False
-
-                clicked_any = False
-                for _ in range(4):
-                    if panel_is_open():
-                        break
-                    clicked_any = click_login_trigger() or clicked_any
-                    time.sleep(1.0)
-
-                if not panel_is_open():
-                    return clicked_any
-
-                click_qr_tab()
-                time.sleep(0.8)
-                return True
-
-            if platform == "boss" and not boss_attach_existing_mode:
-                current_url = browser.get_current_url()
-                is_already_on_boss = "zhipin.com" in current_url or "boss" in current_url.lower()
-                if is_already_on_boss:
-                    await broadcast_log(
-                        "系统",
-                        "已打开招聘页面，将继续使用当前页面",
-                        "info",
-                    )
-                else:
-                    await asyncio.to_thread(browser.open_url, boss_home_url)
-                    await asyncio.sleep(5)
-
-            login_panel_opened_early = await asyncio.to_thread(open_boss_login_panel)
-            if login_panel_opened_early:
-                await broadcast_log(
-                    "系统",
-                    "已自动打开 BS 登录面板，请直接扫码或完成登录验证",
-                    "info",
-                )
-
-
-            def detect_boss_login() -> bool:
-                if not browser.is_session_alive():
-                    return False
-                try:
-                    source = browser.driver.page_source or ""
-                    source_lower = source.lower()
-                except Exception:
-                    source = ""
-                    source_lower = ""
-                try:
-                    current = (browser.driver.current_url or "").lower()
-                except Exception:
-                    current = ""
-
-                # BOSS login detection - be more strict
-                if any(
-                    token in current
-                    for token in [
-                        "/web/passport/",
-                        "/web/common/error",
-                        "/web/common/403",
-                        "security.html",
-                        "verify.html",
-                        "_security_check=",
-                    ]
-                ):
-                    return False
-
-                login_box_indicators = [
-                    "login-box",
-                    "login-form",
-                    "login-dialog",
-                    "login-container",
-                    "pwd-login",
-                    "qrcode-login",
-                    "pop-login",
-                ]
-                for indicator in login_box_indicators:
-                    if indicator in source_lower and (
-                        "登录" in source or "注册" in source
-                    ):
-                        return False
-
-                avatar_indicators = [
-                    ("user-avatar", "geek-avatar"),
-                    (".nav-avatar", ".avatar"),
-                    (".header-avatar", ".user-avatar"),
-                ]
-                logged_in_indicators = [
-                    "nav-avatar",
-                    "geek-avatar",
-                    "user-nav",
-                    "nav-figure",
-                    "沟通过",
-                    "我的在线简历",
-                    "我的投递",
-                ]
-                has_user_element = any(
-                    token in source_lower for token in logged_in_indicators
-                )
-
-                try:
-                    avatar_elem = browser.driver.find_elements(
-                        "css selector",
-                        ".header-avatar, .user-avatar, .nav-avatar, .avatar, .geek-nav, .user-nav, .nav-figure, .nav-figure-img",
-                    )
-                    has_avatar_element = bool(avatar_elem)
-                except Exception:
-                    has_avatar_element = False
-
-                if not has_user_element and not has_avatar_element:
-                    return False
-
-                try:
-                    cookie_names = {
-                        c.get("name", "") for c in browser.driver.get_cookies()
-                    }
-                    has_stoken = "__zp_stoken__" in cookie_names
-                    has_auth = "zp_at" in cookie_names or "bst" in cookie_names
-                    if has_stoken and has_auth:
-                        return True
-                    if has_stoken and has_avatar_element:
-                        return True
-                except Exception:
-                    pass
-
-                if "/web/geek/job" in current or "/web/geek/jobs" in current:
-                    if ('class="job-info"' in source_lower) or (
-                        "new_list_job_" in source_lower
-                    ):
-                        return True
-                return False
-
             if platform == "liepin":
                 await set_task_phase("searching", "正在搜索 LP 公开职位", platform)
                 await broadcast_log("搜索", "正在搜索 LP 公开职位，无需登录")
             else:
-                is_logged_in = await asyncio.to_thread(detect_boss_login)
+                await set_task_phase("authenticating", "正在检查 BS 登录状态", platform)
+                if not await prepare_boss(applier, "searching"):
+                    return
 
-                if not is_logged_in:
-                    login_panel_opened = login_panel_opened_early or await asyncio.to_thread(
-                        open_boss_login_panel
-                    )
-                    if not await wait_for_login(applier, "searching", login_panel_opened):
-                        return
-                await set_task_phase("searching", "已登录，正在搜索岗位", platform)
-
-                try:
-                    if not await asyncio.to_thread(browser.is_session_alive):
-                        await broadcast_log(
-                            "系统", "正在重新连接招聘平台", "warning"
-                        )
-                        rebuilt = await asyncio.to_thread(browser.ensure_session)
-                        if not rebuilt:
-                            raise RuntimeError("浏览器会话重建失败")
-                        if not boss_attach_existing_mode:
-                            await asyncio.to_thread(browser.open_url, boss_home_url)
-                            await asyncio.sleep(2)
-                        else:
-                            await broadcast_log(
-                                "系统",
-                                "已重新连接现有 Chrome，会沿用当前页面继续执行",
-                                "info",
-                            )
-                    await asyncio.to_thread(browser.save_cookies)
-                except Exception:
-                    logger.exception("保存浏览器会话失败")
-
-                await broadcast_log("系统", f"{platform_name} 登录成功，正在搜索职位...")
             max_pages = int(full_config.get("search", {}).get("max_pages", 3) or 3)
             max_pages = max(1, max_pages)
             all_jobs = []
@@ -3056,9 +2794,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
                         jobs = await asyncio.to_thread(applier.search_jobs, page)
                         loaded_pages += 1
                     except Exception as e:
-                        if isinstance(e, RuntimeError) and is_security_verification_reason(str(e)):
-                            await stop_platform_task_for_security(platform, str(e))
-                            browser.close()
+                        if isinstance(e, boss.BossSecurityStop) or (isinstance(e, RuntimeError) and is_security_verification_reason(str(e))):
+                            await handle_security_stop(str(e))
                             return
                         if platform == "liepin":
                             logger.warning("猎聘搜索未完成: {}", type(e).__name__)
@@ -3066,23 +2803,9 @@ async def run_apply_task(config: TaskConfig, batch=None):
                             workspace().state["manual_search_url"] = liepin_search_url(keyword, selected_city, page)
                             await broadcast_log("搜索", interrupted_reason, "warning")
                             return
-                        await broadcast_log(
-                            "搜索", f"第 {page} 页加载失败，请检查网络与登录状态", "error"
-                        )
-                        if (
-                            "invalid session" in str(e).lower()
-                            or "browser has closed" in str(e).lower()
-                        ):
-                            await broadcast_log(
-                                "系统", "浏览器会话已失效，任务终止", "error"
-                            )
-                            workspace().state["task_running"] = False
-                            try:
-                                browser.close()
-                            except:
-                                pass
-                            return
-                        jobs = []
+                        interrupted_reason = f"BS 第 {page} 页未能打开，请检查网络与登录状态后恢复任务。"
+                        await broadcast_log("搜索", interrupted_reason, "warning")
+                        return
 
                     if platform == "liepin" and not jobs:
                         # A verified empty page ends this keyword. Never advance
@@ -3211,6 +2934,9 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     )
                 elif status == "unconfirmed":
                     await record_unconfirmed(record_id, applier, company, title)
+                    if platform == "boss" and boss.stop_kind(get_apply_failure_reason(applier)):
+                        await handle_security_stop(get_apply_failure_reason(applier))
+                        return
                 elif status in {"skipped", "dry_run"}:
                     skip_reason = (
                         get_apply_skip_reason(applier)
@@ -3225,6 +2951,11 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     await report_skipped_job(company, title, status, skip_reason)
                 else:
                     failure_reason = get_apply_failure_reason(applier)
+                    if platform == "boss" and boss.stop_kind(failure_reason):
+                        # This direct-run claim has not been sent. Keep it for review.
+                        update_apply_record_status(record_id, "pending")
+                        await handle_security_stop(failure_reason)
+                        return
                     update_apply_record_status(record_id, "failed", failure_reason)
                     await broadcast_log(
                         "投递",
@@ -3259,10 +2990,9 @@ async def run_apply_task(config: TaskConfig, batch=None):
                     if not await wait_for_next_platform_apply(platform_policy):
                         break
 
-            browser.close()
             if batch_stop_reason:
                 if security_stop:
-                    await stop_platform_task_for_security(platform, batch_stop_reason)
+                    await handle_security_stop(batch_stop_reason)
                 else:
                     await set_task_phase("completed", batch_stop_reason, platform)
                     await broadcast_log("系统", batch_stop_reason, "warning")
@@ -3272,6 +3002,8 @@ async def run_apply_task(config: TaskConfig, batch=None):
         except asyncio.CancelledError:
             interrupted_reason = "用户主动停止任务"
             raise
+        except boss.BossSecurityStop as exc:
+            await handle_security_stop(str(exc))
         except LiepinDeliveryPaused as exc:
             interrupted_reason = str(exc)
             await broadcast_log("投递", interrupted_reason, "warning")

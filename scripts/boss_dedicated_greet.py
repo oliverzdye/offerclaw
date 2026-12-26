@@ -15,6 +15,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from src.boss_local_state import BossSecurityStop, classify_chat_button, matches_job_url, stop_kind
 from src.browser import Browser
 from src.database import Database
 from src.job_applier import JobApplier
@@ -25,6 +26,16 @@ KEYWORDS = ["AI产品经理", "产品总监", "产品VP", "产品负责人"]
 CITIES: List[Tuple[str, str]] = [("北京", "101010000"), ("上海", "101020000")]
 RECOMMEND_URL = "https://www.zhipin.com/web/geek/job-recommend?ka=header-job-recommend"
 MAX_CONTACTS = int(os.environ.get("BOSS_MAX_CONTACTS", "80"))
+
+
+def unsupported_mode(config: dict) -> str:
+    """These two unattended scripts cannot provide an interactive review."""
+    apply = config.get("apply", {})
+    if apply.get("dry_run"):
+        return "已开启模拟投递，专用沟通脚本不会发送消息。请在工作台演练。"
+    if apply.get("require_confirmation") or config.get("search", {}).get("boss_review_first") is True:
+        return "已开启逐项确认，专用沟通脚本已停止。请在工作台确认岗位。"
+    return ""
 
 
 def load_config() -> dict:
@@ -88,27 +99,24 @@ def collect_search_jobs(
             )
             logger.info(f"抓取搜索页: {city_name} / {keyword}")
             try:
+                applier.ensure_boss_access()
                 browser.open_url(url)
                 time.sleep(2)
+                applier.ensure_boss_access()
                 current_url = browser.get_current_url() or ""
                 if "/web/geek/jobs" not in current_url:
                     logger.warning(f"搜索页发生跳转，跳过: {current_url}")
                     summary["search_redirects"] += 1
                     continue
-                if applier._detect_access_block():
-                    summary["blocked"] = True
-                    summary["block_reason"] = "BOSS风控限制访问"
-                    return collected
-                if applier._is_security_verification_page():
-                    summary["security_required"] = True
-                    summary["block_reason"] = "搜索结果触发安全验证"
-                    return collected
-
                 applier._scroll_page_smoothly("down", 2)
                 time.sleep(1)
+                applier.ensure_boss_access()
                 applier._scroll_page_smoothly("up", 1)
                 page_source = browser.get_page_source()
+                applier.ensure_boss_access(page_source)
                 jobs = applier._parse_job_list(page_source)
+            except BossSecurityStop:
+                raise
             except Exception as exc:
                 logger.warning(f"搜索阶段异常，保留已抓取结果并结束搜索: {exc}")
                 summary["search_errors"] += 1
@@ -144,20 +152,14 @@ def collect_recommended_jobs(
     seen_urls: set,
 ) -> List[Dict]:
     logger.info("抓取推荐职位页")
+    applier.ensure_boss_access()
     browser.open_url(RECOMMEND_URL)
     time.sleep(2)
-    if applier._detect_access_block():
-        summary["blocked"] = True
-        summary["block_reason"] = "推荐页触发风控限制"
-        return []
-    if applier._is_security_verification_page():
-        summary["security_required"] = True
-        summary["block_reason"] = "推荐页触发安全验证"
-        return []
-
+    applier.ensure_boss_access()
     applier._scroll_page_smoothly("down", 3)
     time.sleep(1)
     page_source = browser.get_page_source()
+    applier.ensure_boss_access(page_source)
     jobs = applier._parse_job_list(page_source)
 
     collected: List[Dict] = []
@@ -231,81 +233,25 @@ def job_matches_filters(base_config: dict, job: Dict, city_name: str = "", keywo
 
 def click_visible_job_card(applier: JobApplier, job: Dict) -> bool:
     job_id = normalize_job_id(job)
-    result = applier.browser.execute_script(
-        """
-        const jobId = arguments[0] || '';
-        const title = (arguments[1] || '').replace(/\\s+/g, '').toLowerCase();
-        const company = (arguments[2] || '').replace(/\\s+/g, '').toLowerCase();
-        const visible = (node) => {
-          if (!node) return false;
-          const style = window.getComputedStyle(node);
-          const rect = node.getBoundingClientRect();
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          return rect.width > 0 && rect.height > 0;
-        };
-        const textOf = (node) => (node.innerText || node.textContent || '')
-          .replace(/\\s+/g, '')
-          .toLowerCase();
-        const anchors = Array.from(
-          document.querySelectorAll('a[href*="/job_detail/"]')
-        ).filter(visible);
-
-        let anchor = null;
-        if (jobId) {
-          anchor = anchors.find((node) => {
-            const href = node.href || node.getAttribute('href') || '';
-            return href.includes(jobId);
-          });
-        }
-        if (!anchor && title) {
-          anchor = anchors.find((node) => {
-            const text = textOf(node);
-            return text.includes(title) && (!company || text.includes(company));
-          });
-        }
-        if (!anchor && title) {
-          anchor = anchors.find((node) => textOf(node).includes(title));
-        }
-        if (!anchor) {
-          return { ok: false, stage: 'job_card_not_found', anchorCount: anchors.length };
-        }
-
-        const card = anchor.closest(
-          'li, .sub-li, .job-card-wrapper, .job-card-box, [class*="job-card"], [class*="job-list"]'
-        ) || anchor;
-        try { anchor.setAttribute('target', '_self'); } catch (_) {}
-        try { card.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
-
-        const clickTarget = card || anchor;
-        const rect = clickTarget.getBoundingClientRect();
-        const x = Math.max(1, rect.left + Math.min(rect.width / 2, 120));
-        const y = Math.max(1, rect.top + Math.min(rect.height / 2, 40));
-        const pointTarget = document.elementFromPoint(x, y) || clickTarget;
-        for (const type of ['mouseover', 'mousedown', 'mouseup', 'click']) {
-          pointTarget.dispatchEvent(new MouseEvent(type, {
-            bubbles: true,
-            cancelable: true,
-            view: window,
-            clientX: x,
-            clientY: y
-          }));
-        }
-        return { ok: true, stage: 'clicked', href: anchor.href || anchor.getAttribute('href') || '' };
-        """,
-        job_id,
-        str(job.get("title") or ""),
-        str(job.get("company") or ""),
-    )
-    if not result or not result.get("ok"):
-        logger.warning(f"列表卡片点击失败: {job.get('title')} - {result}")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
         return False
-    logger.info(f"已点击列表卡片: {job.get('title')} - {result.get('stage')}")
+    links = applier.browser.find_elements_safe(By.CSS_SELECTOR, f'a[href*="/job_detail/{job_id}.html"]')
+    targets = [
+        link for link in links
+        if link.is_displayed() and matches_job_url(link.get_attribute("href"), job_id)
+    ]
+    if len(targets) != 1 or applier._check_stopped():
+        return False
+    applier.ensure_boss_access()
+    link = targets[0]
+    applier.browser.execute_script("arguments[0].target = '_self';", link)
+    link.click()
     time.sleep(2.5)
-    try:
-        applier.browser._switch_to_latest_window()
-    except Exception:
-        pass
     return True
+
+
+class ContactUnconfirmed(RuntimeError):
+    """A contact attempt was interrupted and may already have reached the recruiter."""
 
 
 def contact_job(
@@ -313,111 +259,108 @@ def contact_job(
     db: Database,
     job: Dict,
     summary: Dict,
-    return_url: str = "",
 ) -> str:
     job_id = normalize_job_id(job)
     job["job_id"] = job_id
-    db.save_job(job)
 
+    def failed(message: str) -> str:
+        db.log_action(job_id, "apply", "failed", message)
+        summary["failed"] += 1
+        return "failed"
+
+    if (applier.dry_run or applier.require_confirmation or applier.search_config.get("boss_review_first") is True
+            or applier._check_stopped()):
+        summary["skipped_state"] += 1
+        return "skipped"
+    applier.ensure_boss_access()
     if already_contacted(db, job):
         summary["skipped_existing"] += 1
         return "skipped"
+    if not job_id or not db.save_job(job):
+        return failed("无法保存岗位，已取消本次沟通")
+    clicked = click_visible_job_card(applier, job)
+    applier.ensure_boss_access()
+    if not clicked:
+        return failed("当前列表页未找到可点击岗位卡片")
 
-    logger.info(f"开始沟通: {job.get('title')} - {job.get('company')}")
-    if not click_visible_job_card(applier, job):
-        db.log_action(job_id, "apply", "failed", "当前列表页未找到可点击岗位卡片")
-        summary["failed"] += 1
-        return "failed"
+    def wrong_job() -> bool:
+        if matches_job_url(applier.browser.get_current_url(), job_id):
+            return False
+        summary["skipped_state"] += 1
+        db.log_action(job_id, "apply", "skipped", "无法确认当前职位，已跳过沟通")
+        return True
 
-    page_source = applier.browser.get_page_source()
-    block_reason = applier._detect_access_block(page_source)
-    if block_reason:
-        summary["blocked"] = True
-        summary["block_reason"] = block_reason
-        db.log_action(job_id, "apply", "failed", block_reason)
-        return "blocked"
-
-    if applier._is_security_verification_page(page_source):
-        summary["security_required"] = True
-        summary["block_reason"] = "职位详情页触发安全验证"
-        db.log_action(job_id, "apply", "failed", summary["block_reason"])
-        return "security"
-
-    wait_result = applier.browser_actions.run(
-        {
-            "action": "wait",
-            "by": "css",
-            "selector": applier.BOSS_CHAT_BUTTON_SELECTOR,
-            "state": "clickable",
-            "timeout": 8,
-        }
-    )
-    if not wait_result.get("ok", False):
-        db.log_action(job_id, "apply", "failed", "未找到可点击的沟通按钮")
-        summary["failed"] += 1
-        return "failed"
-
+    if wrong_job():
+        return "skipped"
     chat_btn = applier.browser.wait_for_clickable(
         by=By.CSS_SELECTOR,
         selector=applier.BOSS_CHAT_BUTTON_SELECTOR,
-        timeout=6,
+        timeout=8,
+        unique=True,
     )
+    applier.ensure_boss_access()
+    if wrong_job():
+        return "skipped"
     if not chat_btn:
-        db.log_action(job_id, "apply", "failed", "沟通按钮元素丢失")
-        summary["failed"] += 1
-        return "failed"
+        return failed("未找到可点击的沟通按钮")
 
-    btn_text = (chat_btn.text or "").strip()
-    if "立即沟通" not in btn_text and "继续沟通" not in btn_text:
-        db.log_action(job_id, "apply", "skipped", f"职位按钮状态: {btn_text}")
-        summary["skipped_state"] += 1
+    state = classify_chat_button(chat_btn.text)
+    if state != "new":
+        if state == "contacted":
+            db.update_status(job_id, "chatting")
+            summary["skipped_existing"] += 1
+            reason = "已与招聘方沟通，跳过重复联系"
+        else:
+            summary["skipped_state"] += 1
+            reason = "当前职位不可沟通"
+        db.log_action(job_id, "apply", "skipped", reason)
         return "skipped"
 
-    click_result = applier.browser_actions.run(
-        {
-            "action": "click",
-            "by": "css",
-            "selector": applier.BOSS_CHAT_BUTTON_SELECTOR,
-            "timeout": 8,
-        }
-    )
-    if not click_result.get("ok", False):
-        db.log_action(job_id, "apply", "failed", click_result.get("error", "点击沟通按钮失败"))
-        summary["failed"] += 1
-        return "failed"
-
-    time.sleep(3)
+    # Opening a chat can already contact the recruiter. Persist the no-retry
+    # marker before clicking, including when the browser loses the response.
+    applier.ensure_boss_access()
+    if wrong_job():
+        return "skipped"
+    if applier._check_stopped() or classify_chat_button(chat_btn.text) != "new" or not db.reserve_boss_contact(job):
+        summary["skipped_state"] += 1
+        return "skipped"
+    summary["unconfirmed"] = summary.get("unconfirmed", 0) + 1
+    reason = "开聊或招呼语发送结果待核实，请查看 BOSS 聊天记录"
     try:
-        source_after = applier.browser.get_page_source()
-    except Exception:
-        source_after = ""
-    if applier._is_security_verification_page(source_after):
-        summary["security_required"] = True
-        summary["block_reason"] = "点击沟通后触发安全验证"
-        db.log_action(job_id, "apply", "failed", summary["block_reason"])
-        return "security"
+        # Use the verified element once. A second lookup may target another job.
+        chat_btn.click()
+        applier.ensure_boss_access()
+        time.sleep(3)
+        applier.ensure_boss_access()
+        matched = applier.boss_chat_matches(job)
+        applier.ensure_boss_access()
+        attempted = matched and not applier._check_stopped() and applier._send_boss_common_greeting(job)
+        applier.ensure_boss_access()
+    except BossSecurityStop as exc:
+        reason = f"{exc} {reason}"
+        raise
+    except Exception as exc:
+        try:
+            applier.ensure_boss_access()
+        except BossSecurityStop:
+            raise
+        except Exception:
+            pass
+        raise ContactUnconfirmed(reason) from exc
+    finally:
+        db.log_action(job_id, "apply", "unconfirmed", reason)
 
-    sent = False
-    for _ in range(2):
-        if applier._send_boss_common_greeting():
-            sent = True
-            break
-        time.sleep(1.5)
-
-    if not sent:
-        db.log_action(job_id, "apply", "failed", "未能发送常用语第一条")
-        summary["failed"] += 1
-        return "failed"
-
-    db.update_status(job_id, "chatting")
-    db.log_action(job_id, "apply", "success", "已立即沟通并发送常用语第一条")
-    summary["contacted"] += 1
-    return "success"
+    if not attempted:
+        raise ContactUnconfirmed(reason)
+    # A quick-reply click is neither a delivery receipt nor a sent resume.
+    return "unconfirmed"
 
 
 def restore_page_position(applier: JobApplier, page_url: str, round_index: int):
+    applier.ensure_boss_access()
     applier.browser.open_url(page_url)
     time.sleep(1.5)
+    applier.ensure_boss_access()
     if round_index <= 0:
         return
     applier.browser.execute_script(
@@ -474,9 +417,7 @@ def process_current_job_page(
     restore_page_position(applier, page_url, 0)
 
     for round_index in range(max_scroll_rounds):
-        if summary["blocked"] or summary["security_required"]:
-            return
-        if summary["contacted"] >= MAX_CONTACTS:
+        if summary["unconfirmed"] >= MAX_CONTACTS:
             return
 
         current_url = applier.browser.get_current_url() or ""
@@ -484,15 +425,7 @@ def process_current_job_page(
             restore_page_position(applier, page_url, round_index)
 
         page_source = applier.browser.get_page_source()
-        block_reason = applier._detect_access_block(page_source)
-        if block_reason:
-            summary["blocked"] = True
-            summary["block_reason"] = block_reason
-            return
-        if applier._is_security_verification_page(page_source):
-            summary["security_required"] = True
-            summary["block_reason"] = f"{label}触发安全验证"
-            return
+        applier.ensure_boss_access(page_source)
 
         jobs = applier._parse_job_list(page_source)
         candidates = []
@@ -511,11 +444,9 @@ def process_current_job_page(
             idle_rounds = 0
 
         for job in candidates:
-            if summary["contacted"] >= MAX_CONTACTS:
-                return
             seen_on_page.add(job["job_id"])
-            status = contact_job(applier, db, job, summary, return_url=page_url)
-            if status in {"blocked", "security"}:
+            contact_job(applier, db, job, summary)
+            if summary["unconfirmed"] >= MAX_CONTACTS:
                 return
             restore_page_position(applier, page_url, round_index)
             time.sleep(1)
@@ -524,6 +455,7 @@ def process_current_job_page(
         if idle_rounds >= 3:
             logger.info(f"{label}: 连续多轮未发现新匹配，结束本页")
             return
+        applier.ensure_boss_access()
         scroll_job_list(applier, round_index)
 
 
@@ -540,6 +472,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     config = load_config()
+    mode = unsupported_mode(config)
+    if mode:
+        print(json.dumps({"success": False, "message": mode}, ensure_ascii=False))
+        return 2
     browser = Browser(config)
     db = Database()
     applier = JobApplier(config, browser, db)
@@ -551,6 +487,7 @@ def main() -> int:
         "recommend_processed": False,
         "candidates": 0,
         "contacted": 0,
+        "unconfirmed": 0,
         "skipped_existing": 0,
         "skipped_state": 0,
         "failed": 0,
@@ -575,9 +512,7 @@ def main() -> int:
 
         for city_name, city_code in CITIES:
             for keyword in KEYWORDS:
-                if summary["contacted"] >= MAX_CONTACTS:
-                    break
-                if summary["blocked"] or summary["security_required"]:
+                if summary["unconfirmed"] >= MAX_CONTACTS:
                     break
                 search_url = (
                     "https://www.zhipin.com/web/geek/jobs"
@@ -596,11 +531,7 @@ def main() -> int:
                     max_scroll_rounds=12,
                 )
 
-        if (
-            summary["contacted"] < MAX_CONTACTS
-            and not summary["blocked"]
-            and not summary["security_required"]
-        ):
+        if summary["unconfirmed"] < MAX_CONTACTS:
             logger.info("处理推荐职位页")
             summary["recommend_processed"] = True
             process_current_job_page(
@@ -613,29 +544,26 @@ def main() -> int:
                 max_scroll_rounds=16,
             )
 
-        result = {
-            "success": not summary["blocked"] and not summary["security_required"],
-            "contacted": summary["contacted"],
-            "blocked": summary["blocked"],
-            "security_required": summary["security_required"],
-            "block_reason": summary["block_reason"],
-            "searched_urls": summary["searched_urls"],
-            "search_redirects": summary["search_redirects"],
-            "search_errors": summary["search_errors"],
-            "recommend_processed": summary["recommend_processed"],
-            "candidates": summary["candidates"],
-            "skipped_existing": summary["skipped_existing"],
-            "skipped_state": summary["skipped_state"],
-            "failed": summary["failed"],
-        }
-        print(json.dumps(result, ensure_ascii=False))
-        return 0 if result["success"] else 1
+        summary["success"] = not (summary["unconfirmed"] or summary["failed"])
+        if summary["unconfirmed"]:
+            summary["message"] = "招呼语发送结果待核实，请查看 BOSS 聊天记录。"
+    except (BossSecurityStop, ContactUnconfirmed) as exc:
+        keep_browser_open = True
+        summary["success"] = False
+        summary["message"] = str(exc)
+        if isinstance(exc, BossSecurityStop):
+            kind = stop_kind(str(exc))
+            summary["blocked"] = kind == "blocked"
+            summary["security_required"] = kind == "verification"
+            summary["block_reason"] = str(exc)
     finally:
         if not keep_browser_open:
             try:
                 browser.close()
             except Exception:
                 pass
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if summary["success"] else 1
 
 
 if __name__ == "__main__":

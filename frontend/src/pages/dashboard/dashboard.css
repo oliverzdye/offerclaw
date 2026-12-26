@@ -33,6 +33,7 @@
 .launch-bar .channel-picker .df-choice {width:96px;min-width:90px;font-size:13px;gap:4px;font-weight:500}
 .desk-alert {padding:10px 16px;background:var(--accent-warning-light);color:var(--accent-warning);border-radius:12px;font-size:13px}
 .desk-alert.ok {background:var(--accent-success-light);color:var(--accent-success)}
+.desk-alert>span {flex:1;min-width:0;overflow-wrap:anywhere}
 .desk-alert button,.desk-alert a {flex:none;margin-left:auto;font-weight:600;text-decoration:underline;text-underline-offset:3px}
 .desk-alert .icon-button {min-height:30px;width:30px;color:inherit}
 .desk-alert button+.icon-button {margin-left:0}

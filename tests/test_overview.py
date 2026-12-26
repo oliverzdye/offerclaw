@@ -309,3 +309,109 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("安全验证", event["data"]["message"])
         self.assertNotIn("private", str(event))
         self.assertEqual(self.client.get("/api/task/status").json()["logs"], [event["data"]])
+
+    def test_bs_login_check_exposes_only_a_safe_result(self):
+        self.register()
+        with patch.object(api, "Browser") as browser, patch.object(api.JobApplier, "ensure_boss_access"), \
+             patch.object(api.JobApplier, "inspect_boss_page") as inspect, \
+             patch.object(api.time, "sleep"):
+            for status, blocked, challenge, login in [
+                ("blocked", True, True, True),
+                ("verification", False, True, True),
+                ("login_required", False, False, False),
+                ("ready", False, False, True),
+            ]:
+                inspect.return_value = {
+                    "blocked": blocked, "security_required": challenge,
+                    "logged_in": login, "url": "private", "chat_button_found": True,
+                }
+                response = self.client.post("/api/boss/check", json={})
+                self.assertEqual(response.status_code, 200)
+                result = response.json()
+                self.assertEqual(set(result), {"success", "message", "status"})
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["success"], status == "ready")
+                self.assertNotIn("private", response.text)
+            self.assertEqual(browser.return_value.close.call_count, 4)
+
+    def run_bs_approval(self, space, status, reason, count=2):
+        with closing(api.get_db()) as db, db:
+            db.executemany("""INSERT INTO apply_records
+                    (job_title,company,status,job_url,session_id)
+                    VALUES(?, '公司', 'approved', ?, 'selected_test')""",
+                [(str(i), f"https://www.zhipin.com/job_detail/{i}.html") for i in range(1, count + 1)])
+        browser = Mock()
+        worker = Mock(browser=browser, last_failure_reason=reason)
+        worker.apply_job.return_value = status
+        worker.boss_logged_in.return_value = True
+        prompts = []
+
+        async def observe(_):
+            if space.state["task_phase"] == "waiting_verification" and not prompts:
+                prompts.append(space.state['task_message'])
+                browser.close.assert_not_called()
+                self.assertTrue(space.state["waiting_for_login"])
+                await api.confirm_login()
+
+        async def run():
+            api.queue_task(api.TaskConfig(keywords="", platform="boss", run_approved_only=True),
+                           batch="selected_test")
+            await space.state["current_task"]
+
+        with patch.object(api, "JobApplier", return_value=worker), \
+             patch.object(api, "Browser", return_value=browser), \
+             patch.object(space.manager, "broadcast", side_effect=observe), \
+             patch.object(api, "validate_record_against_runtime_filters", return_value=(True, "")), \
+             patch.object(api.asyncio, "sleep", new=AsyncMock()), \
+             patch.object(api, "wait_for_next_platform_apply") as wait:
+            asyncio.run(run())
+            wait.assert_not_called()
+            worker.apply_job.assert_called_once()
+            browser.close.assert_called_once()
+        self.assertFalse(space.state["task_running"])
+        self.assertFalse(space.state["waiting_for_login"])
+        self.assertEqual(space.state["task_phase"], "interrupted")
+        self.assertNotIn("private", str(space.state["logs"]))
+        return prompts, worker
+
+    def test_bs_verification_after_chat_preserves_remaining_approvals(self):
+        space = self.register()
+        prompts, worker = self.run_bs_approval(space, "unconfirmed", api.boss.VERIFY)
+        self.assertEqual(prompts, [api.boss.VERIFY])
+        self.assertEqual(worker.boss_logged_in.call_count, 2)
+        self.assertTrue(space.state["interrupted_task_resumable"])
+        self.assertIn("本轮已结束", space.state["task_message"])
+        self.assertNotIn("LP", str(space.state["logs"]))
+        self.assertEqual(len(api.get_records_by_session_and_status("selected_test", "approved")), 1)
+        row = api.get_records_by_session_and_status("selected_test", "unconfirmed")[0]
+        rid = row['id']
+        info = self.client.get(f"/api/records/{rid}").json()
+        self.assertIn('不会重复发送', info['failure_hint'])
+        with patch.object(api, "queue_task") as launch:
+            self.assertEqual(self.client.post("/api/records/retry", json={"record_ids":[rid]}).status_code, 409)
+            self.client.post(f"/api/records/{rid}/confirm-delivery").raise_for_status()
+            launch.assert_not_called()
+
+    def test_bs_restriction_before_contact_preserves_approval_without_waiting(self):
+        space = self.register()
+        prompts, _ = self.run_bs_approval(space, "failed", api.boss.BLOCKED)
+        self.assertFalse(prompts)
+        self.assertIn("限制访问", space.state["task_message"])
+        self.assertEqual(len(api.get_records_by_session_and_status("selected_test", "approved")), 2)
+
+    def test_bs_last_ambiguous_job_cannot_be_relaunched(self):
+        space = self.register()
+        self.run_bs_approval(space, "unconfirmed", api.boss.BLOCKED, count=1)
+        self.assertFalse(space.state["interrupted_task_resumable"])
+        self.assertEqual(self.client.post("/api/task/restart-last").status_code, 409)
+
+    def test_bs_legacy_chat_uncertainty_protected_but_timeouts_remain_retryable(self):
+        space = self.register()
+        with closing(api.get_db()) as db, db:
+            db.executemany("""INSERT INTO apply_records(job_title,company,status,job_url,error_message)
+                VALUES('岗位','公司','failed','https://www.zhipin.com/job_detail/a.html', ?)""",
+                [(api.boss.LEGACY_UNCONFIRMED[0],), (api.boss.NO_BUTTON,)])
+        space.ready = False
+        self.assertEqual(self.client.get("/api/records_retryable_ids").json()["record_ids"], [2])
+        self.assertEqual(self.client.get("/api/records/1").json()["status"], "unconfirmed")
+        self.assertIn("沟通", self.client.get("/api/records/2").json()["failure_hint"])

@@ -1,13 +1,7 @@
 anti_detect:
-  audio_noise: true
-  canvas_noise: true
-  disable_webdriver_flag: true
-  enhanced_stealth: true
   human_like_scroll: true
   random_delay: true
   random_mouse_move: true
-  timezone_spoof: true
-  webgl_spoof: true
 apply:
   ai:
     base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
@@ -119,7 +113,6 @@ search:
   city: '101010000'
   city_name: 北京
   default_job_preset_id: ''
-  fast_fallback_on_security: true
   job_presets: []
   keywords: ''
   liepin_dialog_timeout_seconds: 7
@@ -134,7 +127,4 @@ search:
     min: 45
   refresh_wait_max: 7
   refresh_wait_min: 4
-  security_verify_retry: 1
-  security_verify_wait_seconds: 180
-  stop_on_security_verification: true
   strict_browser_search: true

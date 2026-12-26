@@ -2,6 +2,7 @@ import sqlite3
 import json
 import os
 import re
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 import pandas as pd
@@ -173,6 +174,26 @@ class Database:
                 saved += 1
         return saved
 
+    def reserve_boss_contact(self, job: Dict) -> bool:
+        """Serialize the final duplicate check and the marker before a chat click."""
+        job_id = job["job_id"]
+        company, title = self._normalize_company_title(job.get("company"), job.get("title"))
+        with closing(self._get_conn()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("""
+                SELECT 1 FROM jobs WHERE status IN ('chatting','applied')
+                  AND (job_id=? OR (company=? AND title=? AND company<>'' AND title<>''))
+            """, (job_id, company, title)).fetchone():
+                return False
+            now = datetime.now()
+            db.execute("""
+                INSERT INTO jobs(job_id,company,title,url,status,applied_at,updated_at)
+                VALUES(?,?,?,?,'chatting',?,?)
+                ON CONFLICT(job_id) DO UPDATE SET status='chatting',
+                    applied_at=excluded.applied_at, updated_at=excluded.updated_at
+            """, (job_id, company, title, job.get("url"), now, now))
+            return True
+
     def update_status(self, job_id: str, status: str):
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -290,7 +311,7 @@ class Database:
         conn = self._get_conn()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT status FROM jobs WHERE company = ? AND title = ?",
+            "SELECT status FROM jobs WHERE company = ? AND title = ? AND status IN ('chatting','applied')",
             (company.strip(), title.strip())
         )
         row = cursor.fetchone()

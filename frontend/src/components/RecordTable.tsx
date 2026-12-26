@@ -46,6 +46,9 @@ function RecordDetail({ record: initial, close, send, verify, onUpdate }: {
   const record = updated || initial
   const ref = useRef<HTMLDialogElement>(null)
   const platform = recordPlatform(record.job_url)
+  const verificationHint = platform === 'boss'
+    ? '尚未确认简历是否已发送。请在 BS 查看聊天中的简历卡片，系统不会重复发送。'
+    : '尚未收到明确的发送回执。请在 ' + (platform ? platforms[platform] : '招聘平台') + ' 核对投递记录或聊天中的简历卡片，系统不会重复发送。'
   const pending = record.status === 'pending'
   useLayoutEffect(() => {
     const dialog = ref.current!
@@ -71,7 +74,8 @@ function RecordDetail({ record: initial, close, send, verify, onUpdate }: {
             <div><dt>所属平台</dt><dd>{platform ? platforms[platform] : '—'}</dd></div>
             <div><dt>记录时间</dt><dd>{dateTime(record.applied_at)}</dd></div>
           </dl>
-          {record.status === 'unconfirmed' && <p>尚未收到明确的发送回执。请在 LP 核对投递记录或聊天中的简历卡片，系统不会重复发送。</p>}
+          {record.status === 'unconfirmed' && <p>{platform === 'boss' && record.failure_hint
+            ? platformText(record.failure_hint) : verificationHint}</p>}
           {record.status === 'failed' && record.failure_hint && <p>{platformText(record.failure_hint)}</p>}
           <MatchDetails record={record} onEditing={setEditing} onUpdate={row=>{ setUpdated(row); onUpdate(row) }}/>
           {pending && record.message && <div className="record-message"><p>招呼语</p>{record.message}</div>}
@@ -263,8 +267,7 @@ export default function RecordTable({
       )}
       {detail && (
         <RecordDetail key={detail.id} record={detail} onUpdate={onUpdate} close={linkedDetail?.close || (() => setDetail(null))}
-          verify={!disabledActions && detail.status === 'unconfirmed'
-            ? () => actions.verify(detail.id, [detail.company, detail.job_title].filter(Boolean).join(' · ')) : undefined}
+          verify={!disabledActions && detail.status === 'unconfirmed' ? () => actions.verify(detail) : undefined}
           send={!disabledActions && recordPlatform(detail.job_url) &&
             (review || detail.status === 'failed' || detail.status === 'approved') ? () => decide([detail.id]) : undefined} />
       )}

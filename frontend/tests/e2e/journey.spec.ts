@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Cookie, type Page } from '@playwright/test'
 
 const presets = [
   {id:'a',name:'产品设计',keywords:'产品设计',city_name:'上海'},
@@ -12,6 +12,15 @@ async function prepare(page: Page) {
   expect(account.ok()).toBeTruthy()
   const saved = await page.request.put('/api/config/jobs', {data:{job_presets:presets,default_job_preset_id:'a'}})
   expect(saved.ok()).toBeTruthy()
+}
+
+// Reuse one temporary account per worker only when all mutations are mocked.
+// Each test still gets its own browser context, routes and page.
+let readOnlyCookies: Cookie[] | undefined
+async function prepareReadOnly(page: Page) {
+  if (readOnlyCookies) return page.context().addCookies(readOnlyCookies)
+  await prepare(page)
+  readOnlyCookies = await page.context().cookies()
 }
 
 test('shortcut and keyboard selection only prepare a task, direct submission requires a separate confirmation', async ({page}) => {
@@ -85,6 +94,79 @@ test('a failed status check blocks launch, retry restores the current task', asy
   await expect(page.getByRole('dialog')).toContainText('已经提交的内容无法撤回')
   await page.getByRole('button',{name:'取消'}).click()
   await expect(page.getByRole('button',{name:'已登录，继续'})).toBeVisible()
+})
+
+test('BS login checks distinguish blocked, verification and login states without rendering diagnostics', async ({page})=>{
+  await prepareReadOnly(page)
+  let status = ''
+  await page.route('**/api/boss/check', route => route.fulfill({
+    json:{success:status==='ready',status,message:'private diagnostic'},
+  }))
+  for (const width of [1440,390]) {
+    await page.setViewportSize({width,height:844})
+    await page.goto('/dashboard')
+    await page.getByRole('combobox',{name:'选择渠道'}).click()
+    await page.getByRole('option',{name:'BS',exact:true}).click()
+    const check = page.getByRole('button',{name:'检查登录'})
+    for (const [state,hint] of [
+      ['blocked','BS 暂时限制访问'],['verification','BS 需要安全验证'],
+      ['login_required','尚未登录 BS'],['unavailable','暂时无法确认 BS 登录状态'],
+    ]) {
+      status = state
+      await check.click()
+      await expect(page.getByRole('alert')).toContainText(hint)
+      await expect(page.locator('body')).not.toContainText('private diagnostic')
+    }
+    status = 'ready'
+    await check.click()
+    await expect(page.getByText('登录状态正常',{exact:true})).toBeVisible()
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(width)
+  }
+})
+
+test('BS verification acknowledgement never restarts the task automatically', async ({page})=>{
+  await prepareReadOnly(page)
+  const stats = await (await page.request.get('/api/stats')).json()
+  const posts:string[] = []
+  const waiting = { ...stats, current_platform:'boss', task_phase:'waiting_verification',
+    task_running:true, waiting_for_login:true, task_message:'请在浏览器中完成 BS 安全验证' }
+  let state = waiting
+  let resumable = true
+  const clear = 'BS 安全验证已完成，请手动恢复剩余任务。'
+  const blocked = 'BS 暂时限制访问，请在 BS 查看账号状态。'
+  await page.route('**/api/stats',route=>route.fulfill({json:state}))
+  await page.route('**/api/task/*',route=>{
+    if (route.request().method() !== 'POST') return route.continue()
+    const path = new URL(route.request().url()).pathname
+    posts.push(path)
+    state = {...stats, current_platform:'boss',task_phase:'interrupted',task_message:resumable ? clear : blocked,
+      interrupted_task_resumable:resumable}
+    return route.fulfill({json:{success:true}})
+  })
+  for (const width of [1440,390,320]) {
+    posts.length = 0
+    state = waiting
+    resumable = width !== 320
+    await page.setViewportSize({width,height:width===320?568:844})
+    await page.goto('/dashboard')
+    await expect(page.getByRole('heading',{name:'请先完成 BS 安全验证'})).toBeVisible()
+    await expect(page.getByRole('button',{name:'已登录，继续'})).toHaveCount(0)
+    const confirm = page.getByRole('button',{name:'已完成验证'})
+    await expect(confirm).toBeInViewport()
+    await confirm.click()
+    await expect(page.getByRole('heading',{name:'BS 任务已中断'})).toBeVisible()
+    await expect(page.getByText(resumable ? clear : blocked,{exact:true})).toBeInViewport()
+    const restart = page.getByRole('button',{name:'恢复中断任务'})
+    if (resumable) {
+      await restart.click()
+      await page.getByRole('dialog').getByRole('button',{name:'取消'}).click()
+    } else {
+      await expect(restart).toHaveCount(0)
+      await expect(page.getByRole('link',{name:'查看 BS 记录'})).toHaveAttribute('href','/history?platform=BS')
+    }
+    expect(posts).toEqual(['/api/task/confirm-login'])
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(width)
+  }
 })
 
 test('mobile preview confines navigation and dialogs to the phone viewport',async ({page})=>{
@@ -270,10 +352,10 @@ test('match breakdown and job description editing stay inside the dialog without
   expect(sends).toEqual([])
 })
 
-test('unconfirmed LP delivery can only be reconciled locally, never retried', async ({page})=>{
-  await prepare(page)
+for (const channel of ['LP','BS']) test('unconfirmed ' + channel + ' delivery can only be reconciled locally, never retried', async ({page})=>{
+  await prepareReadOnly(page)
   const row = {id:120,job_title:'产品负责人',company:'示例公司',status:'unconfirmed',applied_at:'2026-12-25 19:49:44',
-    score:85,job_url:'https://www.liepin.com/a/120.shtml'}
+    score:85,job_url:channel === 'BS' ? 'https://www.zhipin.com/job_detail/120.html' : 'https://www.liepin.com/a/120.shtml'}
   const posts:string[]=[]
   await page.route('**/api/records?*',r=>r.fulfill({json:{records:[row],total:1,total_pages:1}}))
   await page.route('**/api/records/**',r=>{
@@ -295,10 +377,13 @@ test('unconfirmed LP delivery can only be reconciled locally, never retried', as
     await page.getByRole('button',{name:'查看详情 产品负责人'}).click()
     const dialog=page.getByRole('dialog')
     await expect(dialog).toContainText('系统不会重复发送')
+    await expect(dialog).toContainText('请在 ' + channel)
     await expect(dialog.getByText('再次投递')).toHaveCount(0)
     await expect(dialog.getByRole('button',{name:'标记已投递'})).toBeInViewport()
     await dialog.getByRole('button',{name:'标记已投递'}).click()
     await expect(dialog).toContainText('只更新本地记录')
+    await expect(dialog).toContainText('已在 ' + channel + ' 确认投递成功？')
+    if (channel === 'BS') await expect(dialog).toContainText('只发了招呼语')
     expect(posts).toEqual([])
     await dialog.getByRole('button',{name:'确认已投递'}).click()
     await expect(page.getByRole('status').filter({hasText:'未重复发送简历'})).toBeVisible()

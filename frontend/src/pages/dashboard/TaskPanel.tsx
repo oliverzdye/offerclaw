@@ -23,6 +23,15 @@ const feedback: Record<Action,string> = {
   'restart-last': '已恢复上次任务', 'confirm-login': '已确认登录', check: '登录状态正常',
 }
 
+function bossCheckHint(status: unknown) {
+  switch (status) {
+    case 'blocked': return 'BS 暂时限制访问。请在 BS 查看账号状态，恢复后再试。'
+    case 'verification': return 'BS 需要安全验证。请在 BS 手动完成验证后再检查登录。'
+    case 'login_required': return '尚未登录 BS。请启动 BS 任务，在打开的窗口中登录。'
+    default: return '暂时无法确认 BS 登录状态，请检查网络和浏览器后重试。'
+  }
+}
+
 export function TaskPanel({ revision, reload, empty }: {revision: number; reload: () => void; empty:boolean}) {
   const { stats, available, refreshStats } = useStats()
   const { ask, dialog } = useConfirm()
@@ -60,9 +69,12 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
   const waiting = stats.waiting_for_login
   const paused = stats.task_paused
   const running = stats.task_running || waiting || paused
-  const interrupted = stats.interrupted_task_resumable && !running
+  const canResume = stats.interrupted_task_resumable && !running
+  const bossInterrupted = !running && stats.current_platform === 'boss' && stats.task_phase === 'interrupted'
+  const interrupted = canResume || bossInterrupted
   const manualSearch = interrupted && stats.current_platform === 'liepin' && stats.manual_search_url
   const taskMessage = platformText(stats.task_message || '')
+  const verifying = waiting && stats.current_platform === 'boss' && stats.task_phase === 'waiting_verification'
   const deliveryHint = interrupted && stats.current_platform === 'liepin' && [
     'LP 职位页未能加载，请查看职位原文后再恢复任务。',
     '未能确认 LP 登录状态，请重新登录后再恢复任务。',
@@ -84,12 +96,16 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
         body: action === 'check' ? '{}' : JSON.stringify(task),
       })
       if (res.status === 401) return window.location.reload()
-      if (!res.ok || (await res.json()).success !== true) {
+      const result = res.ok ? await res.json() : null
+      if (!res.ok || result?.success !== true) {
         const text = res.status === 409 ? '任务或方案已有变化，请刷新后再确认。'
-          : action === 'check' ? '未确认登录状态，请在当前设备登录后再试。'
+          : action === 'check' ? bossCheckHint(result?.status)
           : '操作未完成，请刷新查看当前进度。'
         setNote({ text, error:true })
-      } else setNote({text: feedback[action]})
+      } else if (action !== 'confirm-login' || stats.current_platform !== 'boss') {
+        // BS checks the window again after the user acknowledges the prompt.
+        setNote({text: feedback[action]})
+      }
     } catch {
       setNote({text:'暂时无法确认操作结果，请恢复连接后先查看任务进度。', error:true})
     } finally {
@@ -114,16 +130,19 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
 
   const noResults = stats.task_phase === 'completed' && stats.task_message?.includes('没有新增匹配')
   const mode = dry ? '模拟运行' : review ? '人工确认' : '直接提交'
-  const title = waiting ? '请先完成登录' : paused ? '任务已暂停' : running ? phases[stats.task_phase] || '任务进行中'
+  const title = verifying ? '请先完成 BS 安全验证' : waiting ? '请先完成登录' : paused ? '任务已暂停' : running ? phases[stats.task_phase] || '任务进行中'
+    : bossInterrupted ? 'BS 任务已中断'
     : manualSearch ? 'LP 职位页未能打开' : deliveryHint ? 'LP 投递已中断' : interrupted ? '上次任务已中断' : pending ? '有 ' + pending + ' 项待你确认' : approved ? '有 ' + approved + ' 项等待提交'
     : first ? '创建第一个搜索方案' : readOnly ? '管理搜索方案' : noResults ? '本轮没有新增结果' : phases[stats.task_phase] || '准备开始新任务'
-  const subtitle = waiting && stats.current_platform === 'liepin' ? '请在弹窗中登录 LP。若登录后窗口变空白，请点击「已登录，继续」重新检查。'
+  const subtitle = verifying ? '请在打开的窗口中完成验证，再点击「已完成验证」。检查后本轮任务会结束，剩余任务需手动恢复。'
+    : waiting && stats.current_platform === 'liepin' ? '请在弹窗中登录 LP。若登录后窗口变空白，请点击「已登录，继续」重新检查。'
     : waiting ? '在弹出的窗口中登录，完成后回到这里继续。' : paused ? '你可以继续当前任务，或停止后重新选择方案。'
     : running && stats.task_phase === 'searching' ? '正在按方案查找匹配结果，你可以在下方查看进度。'
     : running && stats.current_platform === 'liepin' && stats.task_phase === 'starting' ? '正在准备任务，搜索公开职位无需登录。'
     : running && stats.current_platform === 'liepin' && stats.task_phase === 'authenticating' ? '正在后台核对职位，只有需要登录时才会打开窗口。'
     : running && ['starting','authenticating'].includes(stats.task_phase) ? '请留意新打开的窗口，首次使用可能需要登录。'
     : running ? '本轮已成功 ' + stats.current_session_success_count + ' 项，最新进度会自动更新。'
+    : bossInterrupted ? taskMessage || '请先在 BS 检查账号状态，再查看投递记录。'
     : manualSearch ? '已停止翻页。你可以直接在 LP 查看这一页，或稍后恢复任务。'
     : deliveryHint ? deliveryHint
     : interrupted ? '恢复后将沿用上次的方案和处理方式。'
@@ -157,12 +176,13 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
               <div className="launch-controls">
                 {running ? <>
                   <button className="btn btn-primary" disabled={locked} onClick={() => void execute(waiting ? 'confirm-login' : paused ? 'resume' : 'pause')}>
-                    {waiting ? <><LogIn size={16}/>已登录，继续</> : paused ? <><Play size={16}/>继续任务</> : <><Pause size={16}/>暂停任务</>}
+                    {verifying ? <><ShieldCheck size={16}/>已完成验证</> : waiting ? <><LogIn size={16}/>已登录，继续</> : paused ? <><Play size={16}/>继续任务</> : <><Pause size={16}/>暂停任务</>}
                   </button>
                   <button className="btn btn-secondary stop-task" disabled={locked} onClick={() => ask({title:'停止当前任务？',detail:'停止后将保留已有记录。已经提交的内容无法撤回。',action:'停止任务',accept:()=>void execute('stop')})}><Square size={14}/>停止任务</button>
                 </> : next ? <>
+                  {bossInterrupted && !canResume && <Link className="btn btn-primary" to="/history?platform=BS">查看 BS 记录<ArrowRight size={16}/></Link>}
                   {manualSearch && <a className="btn btn-primary" href={manualSearch} target="_blank" rel="noopener noreferrer">在 LP 查看本页<ExternalLink size={16}/></a>}
-                  {interrupted && !readOnly && <button className={manualSearch ? 'btn btn-secondary' : 'btn btn-primary'} disabled={locked} onClick={() => ask({title:'恢复上次中断的任务？', detail:'会沿用上次的岗位和投递方式，真实投递可能发送消息或简历。',action:'确认恢复',accept:()=>void execute('restart-last')})}><RotateCcw size={16}/>恢复中断任务</button>}
+                  {canResume && !readOnly && <button className={manualSearch ? 'btn btn-secondary' : 'btn btn-primary'} disabled={locked} onClick={() => ask({title:'恢复上次中断的任务？', detail:'会沿用上次的岗位和投递方式，真实投递可能发送消息或简历。',action:'确认恢复',accept:()=>void execute('restart-last')})}><RotateCcw size={16}/>恢复中断任务</button>}
                   {pending > 0 && <Link className={'btn ' + (interrupted ? 'btn-secondary' : 'btn-primary')} to="/review">查看待确认<ArrowRight size={16}/></Link>}
                   {approved > 0 && <Link className={'btn ' + (interrupted || pending ? 'btn-secondary' : 'btn-primary')} to="/history?status=approved">选择待提交项<ArrowRight size={16}/></Link>}
                 </> : first ? <>

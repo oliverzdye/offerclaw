@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AlertCircle, ArrowRight, CheckCircle2, Loader2, X } from 'lucide-react'
 import { useStats } from '../contexts/StatsContext'
+import { platforms } from '../platforms'
+import type { ApplyRecord } from '../types'
 import { useConfirm, useDeliveryConfirm } from './Confirm'
 
 export const readOnly = import.meta.env.VITE_CLOUD_APPLY_UNAVAILABLE === 'true'
@@ -114,13 +116,19 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     })
   }
 
-  function verify(id: number, summary: string) {
+  function verify(record: ApplyRecord) {
     if (locked || readOnly) return
+    const channel = recordPlatform(record.job_url)
+    const name = channel ? platforms[channel] : '招聘平台'
+    const summary = [record.company, record.job_title].filter(Boolean).join(' · ')
+    const check = channel === 'boss'
+      ? '请核对 BS 聊天中的简历卡片。如果只发了招呼语，请保留待核实状态。'
+      : '请先核对 ' + name + ' 投递记录或聊天中的简历卡片。'
     confirm.ask({
-      title: '已在 LP 确认投递成功？',
-      detail: summary + '。请先核对 LP 投递记录或聊天中的简历卡片。确认后只更新本地记录，保留原投递时间，不会重新发送。',
+      title: '已在 ' + name + ' 确认投递成功？',
+      detail: (summary ? summary + '。' : '') + check + '确认后只更新本地记录，保留原投递时间，不会重新发送。',
       action: '确认已投递',
-      accept: () => void submit('confirmed', [id]),
+      accept: () => void submit('confirmed', [record.id]),
     })
   }
 

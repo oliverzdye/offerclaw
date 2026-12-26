@@ -11,7 +11,7 @@ const phaseLabels: Record<string, string> = {
   idle: '准备就绪', starting: '任务启动中', authenticating: '正在检查登录状态', waiting_login: '等待登录',
   searching: '正在搜索', review_pending: '等待人工确认', applying_approved: '处理已确认事项',
   applying: '正在投递', paused: '任务已暂停', stopped: '任务已停止', completed: '任务已完成',
-  interrupted: '任务已中断', running: '任务执行中',
+  interrupted: '任务已中断', running: '任务执行中', waiting_verification: '等待安全验证',
 }
 
 const sections = [

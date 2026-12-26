@@ -93,17 +93,17 @@ class GreetingCostTests(unittest.TestCase):
         applier._simulate_human_mouse_behavior = Mock()
         applier._hover_random_elements = Mock()
         applier._scroll_page_smoothly = Mock()
-        applier._detect_access_block = Mock(return_value=None)
-        applier._wait_for_manual_verification_if_needed = Mock(return_value=True)
         applier._send_greeting = Mock()
         applier._report_progress = Mock()
         applier._set_skip_reason = Mock()
         applier.dry_run = False
+        applier.require_configured_resume = False
         applier.BOSS_CHAT_BUTTON_SELECTOR = "button"
         applier.browser_actions = SimpleNamespace(
             run_checked=Mock(), run=Mock(return_value={"ok": True})
         )
         applier.browser = SimpleNamespace(
+            get_current_url=Mock(return_value="https://www.zhipin.com/job_detail/j1.html"),
             get_page_source=Mock(return_value=""),
             wait_for_clickable=Mock(return_value=SimpleNamespace(text="继续沟通")),
         )
