@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from 'react'
 import { AlertCircle, Ban, ChevronDown, FileText, Loader2, SlidersHorizontal, ShieldCheck, Upload } from 'lucide-react'
-import { isWhole, rangeError, singleChannel, type AppConfig, type Limits } from './model'
+import { cloud, isWhole, rangeError, singleChannel, type AppConfig, type Limits } from './model'
+import { bossFallbackGreeting, bossGreetingRule, usesBossCommonGreeting } from '../../platforms'
 
 type Field<T> = { value: T; change: (value: T) => void }
 type Filter = AppConfig['filter']
@@ -30,8 +31,9 @@ function Range({ title, value, change, hint, unlimited = false }: Field<Limits> 
 }) {
   const hintId = useId()
   const error = rangeError(value, unlimited)
+  const inverted = !!error && isWhole(value.min) && isWhole(value.max)
   const input = (key: keyof Limits, label: string) => <input aria-label={title + label} aria-describedby={hintId}
-    className="input" type="number" min={0} inputMode="numeric" aria-invalid={!!error}
+    className="input" type="number" min={0} inputMode="numeric" aria-invalid={inverted || !isWhole(value[key])}
     placeholder={label} value={Number.isFinite(value[key]) ? value[key] : ''}
     onChange={event => change({ ...value, [key]: event.target.valueAsNumber })} />
   return <fieldset className="min-w-0">
@@ -67,7 +69,7 @@ export function Filters({ value, change }: Field<Filter>) {
         <h2><Ban size={18} />排除条件</h2>
         <p className="cfg-hint mt-1.5">命中排除词的职位会被跳过。多个词用逗号或换行分隔。</p>
       </div>
-      <Range title="期望月薪（千元）" hint="保留薪资有交集的职位，上限填 0 表示不限。" value={value.salary_range}
+      <Range title="期望月薪（千元）" hint="保留薪资有交集的职位，上限填 0 表示不限。设置下限后将跳过薪资未知的职位。" value={value.salary_range}
         change={salary_range => change({ ...value, salary_range })} unlimited />
       <WordList title="排除关键词" hint="匹配职位名称、公司或描述" value={keywords.exclude} change={words('exclude')} />
       <WordList title="排除公司" hint="填写公司名称或关键词" value={blacklist.companies} change={exclusions('companies')} />
@@ -123,21 +125,33 @@ function ResumeField({ filename, upload, uploading, disabled, uploadError, uploa
   </div>
 }
 
-export function Delivery({ value, change, bossReview, ...resume }: Field<Apply> & Resume & { bossReview: boolean }) {
+export function Delivery({ value, change, saved, bossReview, ...resume }: Field<Apply> & Resume & { saved: Apply; bossReview: boolean }) {
   const { ai, dry_run, require_confirmation, greeting, auto_greet } = value
   const patch = (next: Partial<Apply>) => change({ ...value, ...next })
   const [advanced, setAdvanced] = useState(false)
   const invalidLength = !isWhole(ai.max_message_length) || ai.max_message_length < 1
+  const modeChanged = dry_run !== saved.dry_run
+  const reviewChanged = require_confirmation !== saved.require_confirmation
+  const modeHint = cloud ? '当前工作台不能启动任务或发送消息。'
+    : dry_run ? modeChanged
+      ? '保存后，当前任务后续的职位也将改为模拟。已经开始的发送无法撤回。'
+      : '模拟时不会发送消息或简历。'
+    : modeChanged ? '保存后，新任务可真实投递。正在模拟的任务仍会保持模拟。'
+    : singleChannel ? '当前为真实投递，可能向招聘方发送消息或简历。'
+    : '当前为真实投递。BS 发出模板招呼语即算投递成功，不发送简历。LP 可能向招聘方发送消息或简历。'
   return <div className="cfg-columns">
     <section className="cfg-section">
       <h2><ShieldCheck size={19} />投递方式</h2>
       <div className="grid gap-4">
         <Toggle title="模拟投递" value={dry_run} change={dry_run => patch({ dry_run })}
-          hint={dry_run ? '模拟时不会发送消息或简历。保存后，当前任务后续的职位也将改为模拟，已发出的内容无法撤回。' : '当前为真实投递，可能向招聘方发送消息或简历。'} />
+          hint={modeHint} />
         <Toggle title="投递前先确认" value={require_confirmation} change={require_confirmation => patch({ require_confirmation })}
           hint={require_confirmation ? '匹配结果进入待确认列表，由你选择后再投递。'
             : bossReview ? 'LP 匹配后自动投递，BS 仍需确认。' : '匹配成功后自动投递，无需逐项确认。'} />
-        {!dry_run && !require_confirmation && <p className="cfg-risk">
+        {!cloud && (modeChanged || reviewChanged) && <p className="cfg-risk" role="status">
+          <AlertCircle size={16} />投递方式尚未生效。已保存的设置为{saved.dry_run ? '模拟投递' : '真实投递'} · {saved.require_confirmation ? '投递前先确认' : bossReview ? 'LP 自动投递，BS 先确认' : '自动投递'}。
+        </p>}
+        {!cloud && !dry_run && !require_confirmation && <p className="cfg-risk">
           <AlertCircle size={16} />{bossReview ? 'LP 任务' : '任务'}启动后可能直接发送，请先检查简历和招呼语。
         </p>}
       </div>
@@ -155,7 +169,7 @@ export function Delivery({ value, change, bossReview, ...resume }: Field<Apply> 
     </section>
     <section className="cfg-section">
       <h2><FileText size={18} />简历与招呼语</h2>
-      <p className="cfg-hint">上传后会在本地重新评估待确认岗位。建议使用可复制文字的 PDF 或 DOCX，便于识别项目和技能。</p>
+      <p className="cfg-hint">{!cloud && '上传后会在本地重新评估待确认岗位。'}建议使用可复制文字的 PDF 或 DOCX，便于识别项目和技能。</p>
       <ResumeField filename={value.resume_file?.replace(/^[a-f0-9]{32}_/, '')} {...resume} />
       <div>
         <label className="block">
@@ -163,15 +177,22 @@ export function Delivery({ value, change, bossReview, ...resume }: Field<Apply> 
           <textarea className="input" rows={4} placeholder="您好，我对这个职位很感兴趣。" value={greeting}
             onChange={event => patch({ greeting: event.target.value })} />
         </label>
-        <p className="cfg-hint mt-1.5">已确认的招呼语优先，其次使用固定内容。留空则使用默认或自动生成的招呼语。</p>
-        {!value.resume_file && /附件简历|简历附件/.test(greeting) && <p role="status" className="cfg-risk mt-2">
-          <AlertCircle size={16} />招呼语里提到了简历附件，请先上传简历或修改招呼语。
+        {singleChannel ? <p className="cfg-hint mt-1.5">已确认的招呼语优先，其次使用固定内容。留空则使用默认或自动生成的招呼语。</p> : <>
+          <p className="cfg-hint mt-1.5">{bossGreetingRule}</p>
+          {usesBossCommonGreeting(greeting) && (value.boss_saved_greeting
+            ? <p className="cfg-hint mt-1.5 break-words">BS 已选常用语（投递时自动发送）<br />{value.boss_saved_greeting}</p>
+            : <p className="cfg-hint mt-1.5">BS 备用招呼语为「{bossFallbackGreeting}」</p>)}
+          <p className="cfg-hint mt-1.5">LP 优先使用已确认的招呼语，其次使用固定内容。留空时使用默认或自动生成的招呼语。</p>
+        </>}
+        {(singleChannel ? !value.resume_file : !usesBossCommonGreeting(greeting)) && /附件简历|简历附件/.test(greeting) && <p role="status" className="cfg-risk mt-2">
+          <AlertCircle size={16} />{singleChannel ? '招呼语里提到了简历附件，请先上传简历或修改招呼语。'
+            : 'BS 不会发送简历附件，请核对招呼语中提及附件的内容。'}
         </p>}
       </div>
       <div>
         <button className="cfg-disclosure" aria-expanded={advanced || invalidLength} aria-controls="cfg-ai"
           onClick={() => setAdvanced(!advanced)}>
-          <span>自动生成招呼语</span>
+          <span>{singleChannel ? '' : 'LP '}自动生成招呼语</span>
           <span className="cfg-hint ml-auto">{greeting.trim() ? '优先使用固定内容' : ai.enabled && auto_greet ? '已开启' : '已关闭'}</span>
           <ChevronDown size={16} className={advanced || invalidLength ? 'rotate-180' : ''} />
         </button>
@@ -179,8 +200,9 @@ export function Delivery({ value, change, bossReview, ...resume }: Field<Apply> 
           <div className="grid gap-4 pt-4">
             <Toggle title="启用 AI 辅助" hint="可选。生成时会将职位信息与已提供的个人资料提交给 AI 服务。关闭后仍可投递。"
               value={ai.enabled} change={enabled => patch({ ai: { ...ai, enabled } })} />
-            <Toggle title="自动招呼" value={auto_greet} change={auto_greet => patch({ auto_greet })}
-              hint="同时开启两项且固定招呼语留空时，才会尝试自动生成。关闭自动招呼仍会发送消息。" />
+            <Toggle title="自动生成文案" value={auto_greet} change={auto_greet => patch({ auto_greet })}
+              hint={singleChannel ? '同时开启两项且固定招呼语留空时，才会尝试自动生成。关闭后仍会发送消息。'
+                : '仅用于 LP 生成招呼语。BS 会自动发送已确认的模板，无需开启此项。'} />
             {(ai.enabled || invalidLength) && <Numeric title="自动生成字数上限" value={ai.max_message_length}
               error={invalidLength ? '请填写正整数' : ''}
               change={max_message_length => patch({ ai: { ...ai, max_message_length } })} />}

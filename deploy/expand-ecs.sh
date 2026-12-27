@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -e /etc/systemd/system/mistfold-accounts.socket ]]; then
+    echo "Private installation detected. Use deploy/upgrade-private-ecs.sh." >&2
+    exit 1
+fi
 cd "$(dirname "$0")"
 base=/opt/autojobfind
 site=/etc/nginx/conf.d/xianshouai.conf
 snippet=/etc/nginx/snippets/autojobfind.conf
 install -d -m 0755 "$base/public"
-install -m 0644 "$base/friend1/frontend/dist/"{flight.jpg,favicon.svg} "$base/public/"
+install -m 0644 "$base/friend1/frontend/dist/favicon.svg" "$base/public/"
+install -m 0644 "$base/friend1/frontend/dist/assets/"index-*.css "$base/public/account.css"
 
 for slot in $(seq 3 50); do
     identity="autojob-friend$slot"
@@ -16,13 +21,11 @@ for slot in $(seq 3 50); do
     install -d -m 0750 -o root -g "$identity" "$app"
     install -d "$app/backend" "$app/frontend"
     cp -a "$base/friend1/src" "$app/"
-    cp "$base/friend1/backend/"{api,auth,cloudbase}.py "$app/backend/"
+    cp "$base/friend1/backend/"{api,auth,cloudbase,task_progress,delivery_guard}.py "$app/backend/"
     cp -a "$base/friend1/frontend/dist" "$app/frontend/"
     install -d -m 0700 -o "$identity" -g "$identity" "$app/config" "$app/logs" "$app/data"
     cp "$base/friend1/config/config.example.yaml" "$app/config/config.example.yaml"
-    if [[ ! -f "$app/config/config.yaml" ]]; then
-        install -m 0600 -o "$identity" -g "$identity" config.example.yaml "$app/config/config.yaml"
-    fi
+    # Leave existing preferences intact. New accounts use the Web defaults.
     cat > "/etc/systemd/system/autojobfind-slot@$slot.socket" <<UNIT
 [Socket]
 ListenStream=127.0.0.1:$((18500 + slot))
@@ -59,6 +62,8 @@ UNIT
 systemctl daemon-reload
 for slot in $(seq 3 50); do
     systemctl enable --now "autojobfind-slot@$slot.socket" >/dev/null 2>&1
+    # Refresh active instances without starting all idle slots on a small host.
+    systemctl try-restart "autojobfind-slot@$slot.service"
 done
 for port in 18503 18550; do
     curl --max-time 20 -fsS -o /dev/null "http://127.0.0.1:$port/api/stats"

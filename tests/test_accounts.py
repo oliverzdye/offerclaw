@@ -46,6 +46,39 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/login", json=data).status_code, 200)
         self.assertEqual(self.client.get("/api/auth/me").json()["email"], data["email"])
 
+    def test_cloud_slot_keeps_web_defaults_and_never_launches_tasks(self):
+        root = auth.ROOT
+        (root / "config").mkdir()
+        with patch.object(api, "BASE_DIR", root), patch.object(api, "external_slot", True), \
+                patch.object(api, "queue_task") as launch:
+            cfg = self.client.get("/api/config").json()
+            self.assertTrue(cfg["apply"]["require_confirmation"])
+            self.assertEqual(cfg["filter"]["salary_range"], {"min": 0, "max": 0})
+            self.assertEqual(cfg["filter"]["keywords"]["required"], [])
+            self.client.patch("/api/config", json={"config": {"apply": {"min_score": 51}}}).raise_for_status()
+            self.assertEqual(self.client.get("/api/config").json()["apply"]["min_score"], 51)
+            for path in ("task/start", "task/restart-last", "task/resume", "task/confirm-login",
+                         "boss/check", "records/retry", "review/decision", "records/1/confirm-delivery"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.post("/api/" + path, json={}).status_code, 403)
+            self.assertEqual(self.client.put("/api/records/1/description", json={"description": "draft"}).status_code, 403)
+            launch.assert_not_called()
+
+    def test_private_slot_rejects_misrouted_requests_and_stale_writes(self):
+        with patch.object(api, "BASE_DIR", auth.ROOT), patch.object(api, "external_slot", True), \
+                patch.object(api, "private_slot", "2"):
+            headers = {"X-Mistfold-Account": "2", "X-Mistfold-Session": "current"}
+            for account in ("", "1", "3"):
+                response = self.client.get("/api/config", headers={"X-Mistfold-Account": account})
+                self.assertEqual(response.status_code, 401)
+            for view in ("", "stale"):
+                response = self.client.patch("/api/config", headers={**headers, "X-Mistfold-View": view})
+                self.assertEqual(response.status_code, 401)
+            self.assertEqual(api.workspaces, {})
+            self.client.get("/api/config", headers=headers).raise_for_status()
+            response = self.client.post("/api/task/start", headers={**headers, "X-Mistfold-View": "current"})
+            self.assertEqual(response.status_code, 403)
+
     def test_isolation(self):
         a = self.register("a@example.org")
         first = self.client.cookies[auth.COOKIE]
@@ -308,6 +341,51 @@ class Accounts(unittest.TestCase):
             browser.close.assert_called_once()
             self.assertNotIn("暂无职位", self.client.get("/api/task/status").text)
 
+    def test_liepin_verification_keeps_and_reuses_visible_window(self):
+        import threading
+        from unittest.mock import Mock
+
+        space = self.register("lpverify@example.org")
+        browser = Mock()
+        browser.user_data_dir = str(space.root / "liepin_search_profile")
+        browser.is_session_alive.return_value = True
+        applier = Mock(search_config={})
+        applier.liepin_logged_in.return_value = True
+        applier.search_jobs.side_effect = [
+            RuntimeError("LP 要求安全验证，请在浏览器中完成验证"),
+            [],
+        ]
+        interrupted, done = threading.Event(), threading.Event()
+
+        async def observe(message):
+            if not space.state["task_running"] and space.state["task_phase"] == "interrupted":
+                interrupted.set()
+            if not space.state["task_running"] and space.state["task_phase"] in {"completed", "review_pending"}:
+                done.set()
+
+        with (
+            patch.object(api, "Browser", return_value=browser) as browser_cls,
+            patch.object(api, "JobApplier", return_value=applier),
+            patch.object(space.manager, "broadcast", side_effect=observe),
+        ):
+            self.client.post("/api/task/start", json={
+                "keywords": "AI产品", "city": "北京", "platform": "liepin",
+                "dry_run": True, "max_pages": 1,
+            }).raise_for_status()
+            self.assertTrue(interrupted.wait(3))
+            config = browser_cls.call_args.args[0]
+            self.assertFalse(config["browser"]["headless"])
+            self.assertTrue(config["browser"]["user_data_dir"].endswith("liepin_search_profile"))
+            self.assertIsNotNone(space.state["liepin_window"])
+            browser.close.assert_not_called()
+
+            self.client.post("/api/task/restart-last").raise_for_status()
+            self.assertTrue(done.wait(4))
+            self.assertEqual(browser_cls.call_count, 1)
+            self.assertIn("正在使用已打开的 LP 窗口", [entry["message"] for entry in space.state["logs"]])
+            browser.close.assert_called_once()
+            self.assertIsNone(space.state["liepin_window"])
+
     def test_liepin_interrupted_delivery_keeps_approval_without_opening_login(self):
         import threading
         from unittest.mock import Mock
@@ -329,7 +407,7 @@ class Accounts(unittest.TestCase):
         ):
             self.client.post("/api/review/decision", json={"record_ids": [3]}).raise_for_status()
             self.assertTrue(done.wait(3))
-            self.assertTrue(browser.call_args.args[0]["browser"]["headless"])
+            self.assertFalse(browser.call_args.args[0]["browser"]["headless"])
             browser.assert_called_once()
             browser.return_value.open_liepin_login.assert_not_called()
             applier.apply_job.assert_not_called()
@@ -364,7 +442,7 @@ class Accounts(unittest.TestCase):
             self.client.post("/api/task/confirm-login").raise_for_status()
             self.assertTrue(done.wait(4))
             modes = [call.args[0]["browser"] for call in browser.call_args_list]
-            self.assertEqual([cfg["headless"] for cfg in modes], [True, False, True])
+            self.assertEqual([cfg["headless"] for cfg in modes], [False, False, False])
             self.assertEqual(len({cfg["user_data_dir"] for cfg in modes}), 1)
             browser.return_value.open_liepin_login.assert_called_once()
             self.assertEqual(applier.prepare_liepin_job.call_count, 2)

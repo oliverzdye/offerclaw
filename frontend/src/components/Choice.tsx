@@ -76,6 +76,6 @@ export default function Choice({ label, value, options, disabled, triggerLabel, 
         className={active === i ? 'focused' : ''}>
         {opt.label}{i === selected && <Check size={16}/>}
       </li>)}
-    </ul>, button.current?.closest('dialog') || document.body)}
+    </ul>, button.current?.closest('dialog, [data-account-view]') || document.body)}
   </>
 }

@@ -1,7 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, Check, GripVertical, MapPin, Plus, Star, Trash2 } from 'lucide-react'
 import { useConfirm } from '../../components/Confirm'
-import { cloud, emptyPreset, normalizePreset, parseList, validPreset, type AppConfig, type Preset } from './model'
+import { cityError, cloud, emptyPreset, normalizePreset, parseList, type AppConfig, type Preset } from './model'
 
 function NewJob({ draft, change, cancel, submit, focus }: {
   draft: Preset; change: (job: Preset) => void; cancel: () => void; submit: (job: Preset) => void; focus: boolean
@@ -9,11 +9,22 @@ function NewJob({ draft, change, cancel, submit, focus }: {
   const words = parseList(draft.keywords)
   const name = draft.name.trim() || words[0] || ''
   const normalized = normalizePreset({ ...draft, name, keywords: draft.keywords.trim() || name })
-  const canAdd = validPreset(normalized)
+  const error = !name ? '请填写职位名称或搜索关键词' : cityError(normalized.city_name)
+    || (!normalized.keywords ? '请补全搜索关键词或留空' : '')
+  const field = !name ? 'title' : cityError(normalized.city_name) ? 'city' : 'keywords'
   const [attempted, setAttempted] = useState(false)
-  function add(event: FormEvent) {
+  function validation(key: string) {
+    const invalid = attempted && !!error && key === field
+    return { name: key, 'aria-invalid': invalid, 'aria-describedby': invalid ? 'cfg-add-error' : undefined }
+  }
+  function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canAdd) return setAttempted(true)
+    if (error) {
+      setAttempted(true)
+      const input = event.currentTarget.elements.namedItem(field)
+      if (input instanceof HTMLElement) input.focus()
+      return
+    }
     submit({ ...normalized, id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` })
   }
 
@@ -22,26 +33,24 @@ function NewJob({ draft, change, cancel, submit, focus }: {
       <label>
         <span className="label">职位名称</span>
         <input autoFocus={focus} className="input" aria-label="职位名称" value={draft.name} placeholder="如 前端开发"
-          aria-invalid={attempted && !name} onChange={event => change({ ...draft, name: event.target.value })} />
+          {...validation('title')} onChange={event => change({ ...draft, name: event.target.value })} />
       </label>
       <label>
         <span className="label">城市</span>
         <span className="relative block">
           <MapPin size={16} className="cfg-pin" />
           <input className="input !pl-9" aria-label="城市" value={draft.city_name} placeholder="如 北京"
-            aria-invalid={attempted && !normalized.city_name} onChange={event => change({ ...draft, city_name: event.target.value })} />
+            {...validation('city')} onChange={event => change({ ...draft, city_name: event.target.value })} />
         </span>
       </label>
     </div>
     <div>
       <label className="label" htmlFor="cfg-keywords">搜索关键词 <span className="cfg-hint font-normal">（可选）</span></label>
       <textarea className="input" id="cfg-keywords" aria-label="搜索关键词" value={draft.keywords} rows={3}
-        placeholder="如 前端工程师，Web 开发" aria-invalid={attempted && !!name && !normalized.keywords}
+        placeholder="如 前端工程师，Web 开发" {...validation('keywords')}
         onChange={event => change({ ...draft, keywords: event.target.value })} />
       <p className="cfg-hint mt-1.5">留空时用职位名称搜索。多个词用顿号、逗号或换行分隔。</p>
-      {attempted && !canAdd && <p className="cfg-error" role="alert">
-        {!name ? '请填写职位名称或搜索关键词' : !normalized.city_name ? '请填写城市' : '请补全搜索关键词或留空'}
-      </p>}
+      {attempted && error && <p id="cfg-add-error" className="cfg-error" role="alert">{error}</p>}
     </div>
     <div className="flex flex-wrap justify-end gap-2">
       <button type="button" className="btn btn-secondary" onClick={cancel}>取消</button>
@@ -89,11 +98,11 @@ export function Jobs({ search, change, draft, changeDraft, status, focus }: Prop
       <div>
         <h2>{draft ? (jobs.length ? '添加搜索方案' : '创建第一个搜索方案') : <>搜索方案<span className="badge badge-primary">{jobs.length}</span></>}</h2>
         <p className="cfg-hint mt-1.5">{draft
-          ? '每个方案对应一个城市，可包含多个搜索关键词。'
-          : jobs.length ? '工作台会优先选中默认方案。修改后自动保存。' : cloud ? '创建搜索方案，保存常用的职位与城市。' : '创建首个搜索方案，即可在工作台开始任务。'}</p>
+          ? '每个方案对应一个城市。确认添加后只保存方案，不会启动任务。'
+          : jobs.length ? '首次进入工作台时会选中默认方案。' : cloud ? '创建搜索方案，保存常用的职位与城市。' : '创建首个搜索方案，即可在工作台开始任务。'}</p>
       </div>
       {!draft && <button className={jobs.length ? 'btn btn-secondary' : 'btn btn-primary'} onClick={() => changeDraft(emptyPreset(search.city_name))}>
-        <Plus size={17} />添加职位
+        <Plus size={17} />添加方案
       </button>}
     </div>
     {draft && <NewJob draft={draft} change={changeDraft} cancel={() => changeDraft(null)} focus={focus || !!jobs.length}
@@ -103,6 +112,10 @@ export function Jobs({ search, change, draft, changeDraft, status, focus }: Prop
       }} />}
     {jobs.map((job, index) => {
       const isDefault = job.id === search.default_job_preset_id
+      const cityIssue = cityError(job.city_name)
+      const missingKeywords = !parseList(job.keywords).length
+      const error = !job.name.trim() ? '请填写职位名称' : cityIssue || (missingKeywords ? '请填写搜索关键词' : '')
+      const errorId = error ? 'cfg-job-error-' + index : undefined
       const patch = (key: keyof Preset, raw: string) =>
         update(jobs.map(item => item.id === job.id ? { ...item, [key]: raw } : item), false)
       return <div key={job.id} className={`cfg-job${dragging === job.id ? ' cfg-dragging' : ''}`}
@@ -120,7 +133,7 @@ export function Jobs({ search, change, draft, changeDraft, status, focus }: Prop
           </span>}
           <span className="cfg-hint tabular-nums">方案 {index + 1}</span>
           <div className="ml-auto flex items-center gap-1">
-            {isDefault ? <span className="badge badge-primary"><Star size={13} />默认岗位</span>
+            {isDefault ? <span className="badge badge-primary"><Star size={13} />默认方案</span>
               : <button className="btn btn-sm btn-ghost" onClick={() => change({ ...search, default_job_preset_id: job.id }, true)}>
                   设为默认
                 </button>}
@@ -140,21 +153,21 @@ export function Jobs({ search, change, draft, changeDraft, status, focus }: Prop
         <div className="cfg-job-fields">
           <label>
             <span className="label">职位名称</span>
-            <input className="input" aria-label={`方案 ${index + 1} 的岗位名称`} placeholder="岗位名称" value={job.name} aria-invalid={!job.name.trim()}
+            <input className="input" aria-label={`方案 ${index + 1} 的岗位名称`} placeholder="岗位名称" value={job.name} aria-invalid={!job.name.trim()} aria-describedby={errorId}
               onChange={event => patch('name', event.target.value)} />
           </label>
           <label>
             <span className="label">城市</span>
-            <input className="input" aria-label={`方案 ${index + 1} 的城市`} placeholder="城市" value={job.city_name} aria-invalid={!job.city_name.trim()}
+            <input className="input" aria-label={`方案 ${index + 1} 的城市`} placeholder="城市" value={job.city_name} aria-invalid={!!cityIssue} aria-describedby={errorId}
               onChange={event => patch('city_name', event.target.value)} />
           </label>
           <label>
             <span className="label">搜索关键词</span>
             <textarea aria-label={`方案 ${index + 1} 的关键词`} rows={Math.min(4, job.keywords.split('\n').length)} className="input" placeholder="用逗号或换行分隔"
-              value={job.keywords} aria-invalid={!parseList(job.keywords).length} onChange={event => patch('keywords', event.target.value)} />
+              value={job.keywords} aria-invalid={missingKeywords} aria-describedby={errorId} onChange={event => patch('keywords', event.target.value)} />
           </label>
         </div>
-        {!validPreset(job) && <p className="cfg-error">请补全名称、城市和关键词，才能保存这个方案。</p>}
+        {error && <p id={errorId} className="cfg-error">{error}</p>}
       </div>
     })}
     {status}

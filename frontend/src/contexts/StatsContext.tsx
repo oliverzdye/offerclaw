@@ -1,3 +1,4 @@
+import { apiFetch } from '../apiFetch'
 import { createContext, useContext, useCallback, useRef, useState, useEffect, ReactNode } from 'react'
 import { Stats } from '../types'
 
@@ -33,6 +34,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
 
   const [available, setAvailable] = useState<boolean | null>(null)
   const revision = useRef(0)
+  const pending = useRef<AbortController>()
   const receive = useCallback((next: Stats) => {
     revision.current++
     setAvailable(true)
@@ -41,24 +43,34 @@ export function StatsProvider({ children }: { children: ReactNode }) {
 
   const refreshStats = useCallback(async () => {
     const request = ++revision.current
+    pending.current?.abort()
+    const controller = new AbortController()
+    pending.current = controller
+    const timeout = window.setTimeout(() => controller.abort(), 12000)
     try {
-      const res = await fetch(import.meta.env.BASE_URL + 'api/stats', { cache: 'no-store' })
+      const res = await apiFetch(import.meta.env.BASE_URL + 'api/stats', { cache: 'no-store', signal: controller.signal })
+      if (request !== revision.current) return
       if (res.status === 401) return window.location.reload()
       if (!res.ok) throw new Error()
       const next = await res.json()
       if (request === revision.current) receive(next)
     } catch {
       if (request === revision.current) setAvailable(false)
+    } finally {
+      window.clearTimeout(timeout)
+      if (pending.current === controller) pending.current = undefined
     }
   }, [receive])
 
   useEffect(() => {
-    function poll() { if (!document.hidden) void refreshStats() }
+    // Slow responses must get a chance to finish before the next interval.
+    function poll() { if (!document.hidden && !pending.current) void refreshStats() }
     void refreshStats()
     const timer = setInterval(poll, 5000)
     document.addEventListener('visibilitychange', poll)
     return () => {
       revision.current++
+      pending.current?.abort()
       clearInterval(timer)
       document.removeEventListener('visibilitychange', poll)
     }

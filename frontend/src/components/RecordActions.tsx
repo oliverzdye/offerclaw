@@ -1,8 +1,9 @@
+import { apiFetch } from '../apiFetch'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AlertCircle, ArrowRight, CheckCircle2, Loader2, X } from 'lucide-react'
 import { useStats } from '../contexts/StatsContext'
-import { platforms } from '../platforms'
+import { bossLoginRequired, platforms } from '../platforms'
 import type { ApplyRecord } from '../types'
 import { useConfirm, useDeliveryConfirm } from './Confirm'
 
@@ -35,7 +36,7 @@ function RecordNotice({ notice, close }: { notice: Notice; close: () => void }) 
         {notice.text}
         {notice.link && (
           <Link to={notice.link === 'history' ? '/history?status=rejected' : '/dashboard'}>
-            {notice.link === 'history' ? '查看已忽略' : '查看进度'} <ArrowRight size={14} />
+            {notice.link === 'history' ? '查看已忽略' : notice.error ? '前往工作台' : '查看进度'} <ArrowRight size={14} />
           </Link>
         )}
       </div>
@@ -55,7 +56,7 @@ function actionError(status: number, detail?: string) {
   return '无法确认处理结果，请先刷新列表，避免重复操作。'
 }
 
-type Decision = 'approved' | 'rejected' | 'retry' | 'confirmed'
+type Decision = 'approved' | 'rejected' | 'retry' | 'confirmed' | 'manual-sent'
 
 export function useRecordActions(onSaved: (ids: number[]) => void, platform?: string) {
   const { dialog, confirmDelivery, checking } = useDeliveryConfirm()
@@ -72,24 +73,34 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     setNotice(null)
     const retry = decision === 'retry'
     const verified = decision === 'confirmed'
-    const url = verified ? 'api/records/' + ids[0] + '/confirm-delivery'
+    const manual = decision === 'manual-sent'
+    const url = manual ? 'api/boss/manual/' + ids[0] + '/sent'
+      : verified ? 'api/records/' + ids[0] + '/confirm-delivery'
       : retry ? 'api/records/retry' : 'api/review/decision'
     try {
-      const response = await fetch(import.meta.env.BASE_URL + url, {
+      const response = await apiFetch(import.meta.env.BASE_URL + url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: verified ? undefined : JSON.stringify({
+        body: verified || manual ? undefined : JSON.stringify({
           record_ids: ids, dry_run,
           ...(retry ? { platform: platform || undefined } : { decision }),
         }),
       })
       const data = await response.json()
       if (!response.ok || data?.success !== true) {
-        warn(actionError(response.status, data?.detail))
+        if (response.status === 409 && data?.detail === bossLoginRequired) {
+          setNotice({ text: '尚未提交。请前往工作台，在专用 Chrome 中登录 BS 并确认后再提交。', error: true, link: 'dashboard' })
+          void refreshStats()
+          return
+        }
+        warn(manual ? '未能标记为已投递，请刷新并核对该职位的状态。' : actionError(response.status, data?.detail))
         return
       }
-      setNotice(verified ? { text:'已标记为投递成功，未重复发送简历。' } : decision === 'rejected'
+      setNotice(manual ? { text:'已记录手动投递，工作台未代发招呼语。' }
+        : verified ? { text:'已标记为投递成功，仅更新了本地记录。' } : decision === 'rejected'
         ? { text: '已忽略 ' + ids.length + ' 条记录。', link: 'history' }
+        : data.platform === 'boss' && !dry_run
+        ? { text: ids.length + ' 个 BS 岗位已加入投递队列。可在工作台查看投递结果。', link: 'dashboard' }
         : { text: '已开始' + (dry_run ? '模拟投递' : '投递') + '，共 ' + ids.length + ' 条。', link: 'dashboard' })
       onSaved(ids)
       void refreshStats()
@@ -100,10 +111,10 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     }
   }
 
-  function send(ids: number[], retry: boolean, summary: string) {
+  function send(ids: number[], retry: boolean, summary: string, boss: boolean) {
     if (locked || readOnly) return
     setNotice(null)
-    void confirmDelivery(ids, (confirmed, dry) => submit(retry ? 'retry' : 'approved', confirmed, dry), warn, summary)
+    void confirmDelivery(ids, (confirmed, dry) => submit(retry ? 'retry' : 'approved', confirmed, dry), warn, summary, boss)
   }
 
   function dismiss(ids: number[], summary: string) {
@@ -122,7 +133,7 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     const name = channel ? platforms[channel] : '招聘平台'
     const summary = [record.company, record.job_title].filter(Boolean).join(' · ')
     const check = channel === 'boss'
-      ? '请核对 BS 聊天中的简历卡片。如果只发了招呼语，请保留待核实状态。'
+      ? '请确认 BS 聊天中有你发出的模板招呼语。仅打开聊天窗口或输入草稿不算投递成功。'
       : '请先核对 ' + name + ' 投递记录或聊天中的简历卡片。'
     confirm.ask({
       title: '已在 ' + name + ' 确认投递成功？',
@@ -132,8 +143,22 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     })
   }
 
+  function decideManual(record: ApplyRecord, choice: 'skip' | 'sent') {
+    if (locked || readOnly || !record.manual_only || record.status !== 'pending') return
+    const summary = [record.company, record.job_title].filter(Boolean).join(' · ')
+    const sent = choice === 'sent'
+    confirm.ask({
+      title: sent ? '已在 BS 手动发出招呼语？' : '确认跳过这个职位？',
+      detail: (summary ? summary + '。' : '') + (sent
+        ? '请在 BS 聊天中核对你发出的模板招呼语。确认后只更新本地记录，不会重复发送。'
+        : '跳过后可在历史记录的「已忽略」中查看，无法撤销。'),
+      action: sent ? '确认已投递' : '确认跳过',
+      accept: () => void submit(sent ? 'manual-sent' : 'rejected', [record.id]),
+    })
+  }
+
   return {
-    locked, send, dismiss, verify, warn,
+    locked, send, dismiss, verify, decideManual, warn,
     clearWarning: () => setNotice(prev => prev?.error ? null : prev),
     feedback: <>
       {dialog}

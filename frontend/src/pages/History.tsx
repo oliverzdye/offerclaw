@@ -1,16 +1,18 @@
+import { apiFetch } from '../apiFetch'
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { RefreshCw } from 'lucide-react'
+import { RefreshCw, X } from 'lucide-react'
 import Choice from '../components/Choice'
 import { platformKey, platforms } from '../platforms'
 import RecordDate, { validDate } from '../components/RecordDate'
 import RecordTable, { statuses } from '../components/RecordTable'
 import { recordPlatform, useRecordActions } from '../components/RecordActions'
-import { pageSize, Pagination, PlatformFilter, RecordPage, RecordState, singleChannel } from '../components/RecordViews'
+import { pageSize, Pagination, PlatformFilter, RecordPage, RecordState, singleChannel, useRecordRoute } from '../components/RecordViews'
 import type { ApplyRecord, PaginatedResponse } from '../types'
 
 const statusChoices = [
   { value: '', label: '全部状态' },
+  { value: 'outcomes', label: '投递结果' },
   ...Object.entries(statuses).map(([value, label]) => ({ value, label })),
 ]
 
@@ -36,6 +38,7 @@ export default function History() {
   const reset = status || date || (!singleChannel && platform) ? () => setParams({}) : undefined
 
   function change(key: string, value: string) {
+    if ((filters.get(key) || '') === value) return
     const next = new URLSearchParams(filters)
     if (value) next.set(key, value)
     else next.delete(key)
@@ -56,6 +59,12 @@ export default function History() {
           <button className="btn btn-secondary icon-button" aria-label="刷新" title="刷新" disabled={busy}
             onClick={() => setReload(n => n + 1)}><RefreshCw size={16} /></button>
         </div>
+        {status === 'outcomes' && <div className="record-outcomes">
+          <span>仅显示成功、失败、模拟和待核实的记录。</span>
+          <button className="record-link" disabled={busy} onClick={() => change('status', '')}>
+            {date ? '查看当天全部状态' : '查看全部状态'}
+          </button>
+        </div>}
         {/* Keep selection across pages but never across a different result set, including browser navigation. */}
         <HistoryList key={query + ':' + reload} query={query} reset={reset} setBusy={setBusy} />
       </div>
@@ -68,14 +77,14 @@ function HistoryList({ query, reset, setBusy }: {
   reset?: () => void
   setBusy: (busy: boolean) => void
 }) {
-  const [route, setRoute] = useSearchParams()
+  const { page, setPage, recordId, close } = useRecordRoute()
   const params = new URLSearchParams(query)
   const status = params.get('status')
   const platform = params.get('platform')
   const scope = status === 'approved' ? 'approved' : !status || status === 'failed' ? 'failed' : ''
-  const [page, setPage] = useState(1)
   const [reload, setReload] = useState(0)
-  const [data, setData] = useState<PaginatedResponse<ApplyRecord> | null>(null)
+  const [result, setData] = useState<PaginatedResponse<ApplyRecord> | null>(null)
+  const data = result?.page === page ? result : null
   const [failed, setFailed] = useState(false)
   const [selected, setSelected] = useState<number[]>([])
   const [selectionPlatform, setSelectionPlatform] = useState('')
@@ -98,21 +107,19 @@ function HistoryList({ query, reset, setBusy }: {
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
+    setFailed(false)
+    setSelecting(false)
     async function load() {
       const search = new URLSearchParams(query)
       search.set('page', String(page))
       search.set('page_size', String(pageSize))
       try {
-        const response = await fetch(import.meta.env.BASE_URL + 'api/records?' + search, { signal })
+        const response = await apiFetch(import.meta.env.BASE_URL + 'api/records?' + search, { signal })
         if (!response.ok) throw new Error()
         const result: PaginatedResponse<ApplyRecord> = await response.json()
         if (signal.aborted) return
         if (!Array.isArray(result?.records)) throw new Error()
-        if (page > Math.max(1, result.total_pages)) {
-          setPage(Math.max(1, result.total_pages))
-          return
-        }
-        setData(result)
+        setData({ ...result, page })
       } catch {
         if (!signal.aborted) setFailed(true)
       }
@@ -123,6 +130,38 @@ function HistoryList({ query, reset, setBusy }: {
       selectRequest.current?.abort()
     }
   }, [page, query, reload])
+
+  const lastPage = data && Math.max(1, data.total_pages)
+  useEffect(() => {
+    if (lastPage && page > lastPage) setPage(lastPage, true)
+  }, [lastPage, page, setPage])
+
+  // Newer records can push a dashboard link off the current page between clicks.
+  // Use the detail endpoint only when the list cannot supply the requested row.
+  const missingId = data && lastPage && page <= lastPage && recordId &&
+    !data.records.some(row => row.id === recordId) ? recordId : 0
+  const [extra, setExtra] = useState<ApplyRecord | null>(null)
+  const [unavailable, setUnavailable] = useState(false)
+  useEffect(() => {
+    setExtra(null)
+    setUnavailable(false)
+    if (!missingId) return
+    const controller = new AbortController()
+    const { signal } = controller
+    async function loadDetail() {
+      try {
+        const response = await apiFetch(import.meta.env.BASE_URL + 'api/records/' + missingId, { signal })
+        if (!response.ok) throw new Error()
+        const row: ApplyRecord = await response.json()
+        if (row?.id !== missingId || (singleChannel && recordPlatform(row.job_url) !== 'liepin')) throw new Error()
+        if (!signal.aborted) setExtra(row)
+      } catch {
+        if (!signal.aborted) setUnavailable(true)
+      }
+    }
+    void loadDetail()
+    return () => controller.abort()
+  }, [missingId])
 
   function select(ids: number[]) {
     const current = new Set(ids)
@@ -151,7 +190,7 @@ function HistoryList({ query, reset, setBusy }: {
     search.set('include_status', scope)
     setSelecting(true)
     try {
-      const response = await fetch(import.meta.env.BASE_URL + 'api/records_retryable_ids?' + search, { signal })
+      const response = await apiFetch(import.meta.env.BASE_URL + 'api/records_retryable_ids?' + search, { signal })
       if (!response.ok) throw new Error()
       const data = await response.json()
       if (signal.aborted) return
@@ -166,27 +205,28 @@ function HistoryList({ query, reset, setBusy }: {
     }
   }
 
-  const linked = page === 1 ? data?.records.find(row => String(row.id) === route.get('record')) : undefined
-  function closeLinked() {
-    const next = new URLSearchParams(route)
-    next.delete('record')
-    setRoute(next, { replace: true })
-  }
+  const linked = extra?.id === missingId ? extra : undefined
 
   return (
     <div ref={anchor}>
       {actions.feedback}
-      {failed || !data?.records.length ? (
-        <RecordState loading={!data && !failed} failed={failed} refresh={refresh} reset={reset} />
-      ) : (
+      {!!missingId && !linked && <div className={'record-notice ' + (unavailable ? 'is-error' : 'is-busy')}
+        role={unavailable ? 'alert' : 'status'}>
+        {unavailable ? '暂时无法打开这条记录，请刷新后重试。' : '正在打开投递详情…'}
+        <button className="btn btn-ghost btn-sm" aria-label="关闭提示" onClick={close}><X size={16} /></button>
+      </div>}
+      {(failed || !data?.records.length) && (
+        <RecordState loading={!failed && (!data || !!lastPage && page > lastPage)} failed={failed} refresh={refresh} reset={reset} />
+      )}
+      {data && (data.records.length > 0 || linked) && (
         <RecordTable onUpdate={row => setData(prev => prev && ({...prev,
           records:prev.records.map(item => item.id === row.id ? row : item)}))} rows={data.records} count={data.total} scope={scope} selected={selected} onSelect={select}
-          linkedDetail={linked ? { record: linked, close: closeLinked } : undefined}
-          actions={actions} selectionPlatform={selectionPlatform} disabled={selecting}
-          onSelectAll={data.total_pages > 1 && scope ? selectAll : undefined}
+          linkedDetail={linked}
+          actions={actions} selectionPlatform={selectionPlatform} disabled={selecting || !!missingId && !linked && !unavailable}
+          onSelectAll={data.total_pages > 1 && scope && platform ? selectAll : undefined}
+          selectByPlatform={data.total_pages > 1 && !platform && !!status && !!scope}
           pages={<Pagination page={page} pages={data.total_pages} disabled={actions.locked || selecting}
             onPage={next => {
-              setData(null)
               setPage(next)
               anchor.current?.scrollIntoView({ block: 'start' })
             }} />} />

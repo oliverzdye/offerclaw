@@ -82,7 +82,9 @@ class JobFilter:
         if not self._normalized_text(title):
             return False
 
-        candidates = self._keyword_candidates()
+        # The active search box contains one term at a time. Match against
+        # the same complete preset as the score, including on a resumed page.
+        candidates = self._keyword_candidates(self.search_config.get("match_keywords"))
         if not candidates:
             return True
 
@@ -196,9 +198,11 @@ class JobFilter:
             is_valid, reason = self.is_valid_job(job)
             if is_valid:
                 self.score_job(job)
-                filtered.append(job)
-            else:
-                logger.debug(f"职位被过滤: {job.get('title')} - {reason}")
+                if job["score"] >= self.min_score:
+                    filtered.append(job)
+                    continue
+                reason = f"匹配分低于最低要求 ({job['score']} < {self.min_score})"
+            logger.debug(f"职位被过滤: {job.get('title')} - {reason}")
         filtered.sort(key=lambda x: x.get('score', 0), reverse=True)
         logger.info(f"筛选完成: {len(jobs)} -> {len(filtered)} 个职位")
         return filtered

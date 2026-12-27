@@ -1,5 +1,5 @@
 import { type ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowRight, ChevronLeft, ChevronRight, Loader2, RefreshCw, Search } from 'lucide-react'
 import { readOnly } from './RecordActions'
 import { platforms } from '../platforms'
@@ -7,6 +7,43 @@ import './records.css'
 
 export const pageSize = 15
 export const singleChannel = import.meta.env.VITE_LIEPIN_ONLY === 'true'
+
+function positive(value: string | null) {
+  return value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(+value) ? +value : 0
+}
+
+// Only the list that was used to open a dialog is a safe Back target.
+// A link from the dashboard (or a bookmark) closes onto its own list.
+export function useRecordRoute() {
+  const [params, setParams] = useSearchParams()
+  const { state } = useLocation()
+  const navigate = useNavigate()
+  const page = positive(params.get('page')) || 1
+  const recordId = positive(params.get('record'))
+  const search = typeof state?.reviewSearch === 'string' ? state.reviewSearch : ''
+
+  function change(values: Record<string, string>, replace = false, nextState = state) {
+    const next = new URLSearchParams(params)
+    for (const [key, value] of Object.entries(values)) {
+      if (value) next.set(key, value)
+      else next.delete(key)
+    }
+    if (next.toString() !== params.toString() || state !== nextState) {
+      setParams(next, { replace, state: nextState })
+    }
+  }
+
+  return {
+    params, page, recordId, search,
+    setPage: (value: number, replace = false) => change({ page: value > 1 ? String(value) : '' }, replace),
+    open: (id: number) => change({ record: String(id) }, false, { ...state, fromRecordList: true }),
+    close: () => state?.fromRecordList ? navigate(-1) : change({ record: '' }, true),
+    // Keep free text out of URLs and preserve it on browser Back.
+    filter: (values: Record<string, string>, text = search) => change(
+      { ...values, page: '', record: '' }, text !== search, { reviewSearch: text },
+    ),
+  }
+}
 
 export function RecordPage({ review, children }: { review?: boolean; children: ReactNode }) {
   return (
@@ -62,11 +99,12 @@ function EmptyArt({ review }: { review: boolean }) {
   )
 }
 
-export function RecordState({ loading, failed, refresh, review = false, reset }: {
+export function RecordState({ loading, failed, refresh, review = false, currentOnly = false, reset }: {
   loading: boolean
   failed: boolean
   refresh: () => void
   review?: boolean
+  currentOnly?: boolean
   reset?: () => void
 }) {
   if (loading) return <div className="record-empty" role="status"><Loader2 size={26} className="animate-spin" />正在加载…</div>
@@ -79,11 +117,12 @@ export function RecordState({ loading, failed, refresh, review = false, reset }:
   return (
     <div className="record-empty">
       {reset ? <Search size={36} strokeWidth={1.6} /> : <EmptyArt review={review} />}
-      <h2>{reset ? '没有符合条件的记录' : review ? '暂无待确认' : '暂无记录'}</h2>
-      <p>{reset ? '试试其他条件，或清空筛选查看全部记录。' : review
+      <h2>{reset ? '没有符合条件的记录' : currentOnly ? '本轮暂无待确认岗位' : review ? '暂无待确认' : '暂无记录'}</h2>
+      <p>{reset ? '试试其他条件，或清空筛选查看全部记录。' : currentOnly ? '切换到「全部待确认」可查看之前的岗位。' : review
         ? '开始任务后，需要你确认的事项会出现在这里。'
         : '开始任务后，可以在这里查看每条记录的处理结果。'}</p>
-      {reset ? <button className="btn btn-secondary" onClick={reset}>清空筛选</button> :
+      {reset ? <button className="btn btn-secondary" onClick={reset}>清空筛选</button> : currentOnly ?
+        <Link to="/review" className="btn btn-primary">查看全部待确认 <ArrowRight size={16} /></Link> :
         <Link to="/dashboard" className="btn btn-primary">返回工作台 <ArrowRight size={16} /></Link>}
     </div>
   )

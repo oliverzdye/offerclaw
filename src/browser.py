@@ -5,6 +5,7 @@ import re
 import socket
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -14,7 +15,9 @@ from typing import Optional, Tuple, List
 
 from loguru import logger
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import (
+    NoSuchDriverException, NoSuchElementException, StaleElementReferenceException, TimeoutException,
+)
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.edge.options import Options as EdgeOptions
@@ -28,6 +31,54 @@ from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.microsoft import EdgeChromiumDriverManager
 
+from . import boss_local_state as boss
+
+
+class BossProfileBusy(RuntimeError):
+    """The account's dedicated Chrome is still running outside this driver."""
+
+
+# BOSS and Liepin risk scripts read navigator.webdriver and ChromeDriver's
+# cdc_* globals to flag automation. Both also time console.table against
+# console.log in a DevTools probe that navigates away when the table looks slow
+# because ChromeDriver serialises console arguments. Strip the automation
+# markers on both sites and keep console.table on console.log's path.
+_BROWSER_COMPAT_SCRIPT = r"""
+(() => {
+  try {
+    const host = location.hostname || '';
+    const zhipin = !host || host === 'zhipin.com' || host.endsWith('.zhipin.com');
+    const liepin = !host || host === 'liepin.com' || host.endsWith('.liepin.com')
+      || host === 'lietou.com' || host.endsWith('.lietou.com');
+    if (!zhipin && !liepin) return;
+    const clean = (target) => {
+      for (const key of Object.getOwnPropertyNames(target)) {
+        if (/^(\$?cdc_|wdc_|__webdriver|__selenium|__fxdriver|__driver|_Selenium|_selenium|calledSelenium|__lastWatir|\$chrome_asyncScriptInfo|__\$webdriverAsyncExecutor)/.test(key)) {
+          try { delete target[key]; } catch (error) {}
+        }
+      }
+    };
+    clean(window);
+    try { clean(document); } catch (error) {}
+    if (navigator.webdriver) {
+      try {
+        Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
+      } catch (error) {}
+    }
+    if (zhipin || liepin) {
+      try {
+        const originalTable = console.table;
+        console.table = new Proxy(originalTable, {
+          apply(_target, _thisArg, args) {
+            try { return console.log(...args); } catch (error) { return originalTable.apply(console, args); }
+          }
+        });
+      } catch (error) {}
+    }
+  } catch (error) {}
+})();
+"""
+
 
 class Browser:
     def __init__(self, config: dict):
@@ -35,6 +86,8 @@ class Browser:
         self.browser_config = config.get("browser", {})
         platform = str(config.get("search", {}).get("platform") or "").strip().lower()
         self._liepin = platform in {"liepin", "lp"}
+        self._last_blank_reason = None
+        self._keep_task_tab = not self._liepin and self.browser_config.get("keep_task_tab") is True
         self.browser_type = str(
             self.browser_config.get("browser_type", "chrome")
         ).strip().lower()
@@ -54,7 +107,7 @@ class Browser:
         self.user_data_dir = self.browser_config.get("user_data_dir", "")
         self.profile_directory = self.browser_config.get("profile_directory", "Default")
         self.chrome_version_main = self.browser_config.get("chrome_version_main")
-        self.use_existing_browser = bool(
+        self.use_existing_browser = not self._keep_task_tab and bool(
             self.browser_config.get("use_existing_browser", False)
         )
         self.remote_debugging_host = str(
@@ -84,8 +137,10 @@ class Browser:
 
         self._ephemeral_profile_dir: Optional[str] = None
         self._attached_existing_browser = False
-        self._opened_attached_tab = False
         self._task_window_handle: Optional[str] = None
+        self._first_navigation = False
+        self.boss_login_opened = False
+        self._boss_entry_ready_after = 0.0
 
     def _is_edge(self) -> bool:
         return self.browser_type == "edge"
@@ -140,6 +195,8 @@ class Browser:
         profile_directory: Optional[str] = None,
     ) -> Options:
         options = Options()
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        options.add_argument("--disable-blink-features=AutomationControlled")
         if self.browser_config.get("headless"):
             options.add_argument("--headless=new")
         window_size = self.browser_config.get("window_size", [1920, 1080])
@@ -188,6 +245,8 @@ class Browser:
     ) -> EdgeOptions:
         options = EdgeOptions()
         options.use_chromium = True
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        options.add_argument("--disable-blink-features=AutomationControlled")
         if self.browser_config.get("headless"):
             options.add_argument("--headless=new")
         window_size = self.browser_config.get("window_size", [1920, 1080])
@@ -271,6 +330,10 @@ class Browser:
             driver = webdriver.Chrome(options=options)
             return driver
         except Exception as selenium_manager_error:
+            # A session error can occur after Chrome has opened. Only a missing
+            # driver is safe to resolve again for the dedicated BS window.
+            if self._keep_task_tab and not isinstance(selenium_manager_error, NoSuchDriverException):
+                raise
             logger.warning(
                 f"Selenium Manager 初始化失败，尝试 webdriver_manager: {selenium_manager_error}"
             )
@@ -414,8 +477,8 @@ class Browser:
                 }
             )
 
-        # Let Chrome manage the account lock. A temporary profile would
-        # silently discard the login when switching back from manual login.
+        # Let Chrome manage the account lock. Never replace a configured
+        # profile with a temporary one when it is busy.
         temp_root = None
         if not self.user_data_dir:
             temp_root = tempfile.mkdtemp(prefix=self._profile_prefix())
@@ -470,7 +533,42 @@ class Browser:
         if not self.driver:
             raise RuntimeError(f"{self._chromium_browser_name()} 初始化失败: {last_error}")
 
+    def _boss_profile_busy(self) -> bool:
+        """A lock alone may be stale. Let Chrome decide unless its owner is unambiguous."""
+        if not (self._keep_task_tab and self.browser_type == "chrome" and self.user_data_dir
+                and sys.platform in ("darwin", "linux")):
+            return False
+        profile = os.path.abspath(os.path.expanduser(self.user_data_dir))
+        lock = os.path.join(profile, "SingletonLock")
+        try:
+            owner = os.readlink(lock)
+            host, _, pid = owner.rpartition("-")
+            if host != socket.gethostname() or not re.fullmatch(r"[1-9][0-9]{0,9}", pid):
+                return False
+
+            def process_field(field):
+                return subprocess.check_output(
+                    ["ps", "-ww", "-p", pid, "-o", field + "="], text=True,
+                    stderr=subprocess.DEVNULL, timeout=2,
+                ).strip()
+
+            name = os.path.basename(process_field("comm"))
+            if name not in {"Google Chrome", "Google Chrome for Testing", "chrome",
+                            "google-chrome", "google-chrome-stable", "Chromium", "chromium", "chromium-browser"}:
+                return False
+            command = process_field("args")
+            return (not re.search(r"(?:^|\s)--type(?:=|\s)", command)
+                    and re.search(r"(?:^|\s)--user-data-dir=" + re.escape(profile) + r"(?=$|\s--)", command) is not None
+                    and os.readlink(lock) == owner)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return False
+
     def init_driver(self, *_args, **_kwargs):
+        if self._keep_task_tab and self.driver is not None:
+            self._ensure_task_window()
+            return
+        if self._boss_profile_busy():
+            raise BossProfileBusy("上一次的 BS 专用 Chrome 仍在运行")
         if self.browser_type == "safari":
             self._init_safari_driver()
             return
@@ -482,7 +580,6 @@ class Browser:
         self.close()
         self._cleanup_ephemeral_profile()
         self._attached_existing_browser = False
-        self._opened_attached_tab = False
 
         if self.use_existing_browser:
             self._attach_existing_chromium()
@@ -492,12 +589,26 @@ class Browser:
         self.driver.set_page_load_timeout(self.wait_timeout)
         self.driver.implicitly_wait(max(0.0, self.implicit_wait_seconds))
         self._bind_task_window()
+        self._install_browser_compat()
+        self._first_navigation = self._keep_task_tab and self.browser_type == "chrome"
+        self.boss_login_opened = False
+        self._boss_entry_ready_after = 0.0
         logger.info("浏览器初始化完成")
+
+    def _install_browser_compat(self):
+        if self.browser_type not in ("chrome", "edge") or not self.driver:
+            return
+        try:
+            self.driver.execute_cdp_cmd(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": _BROWSER_COMPAT_SCRIPT},
+            )
+        except Exception as e:
+            logger.debug(f"注册页面兼容脚本失败: {e}")
 
     def _init_safari_driver(self):
         self.close()
         self._attached_existing_browser = False
-        self._opened_attached_tab = False
 
         logger.info("正在初始化 Safari 浏览器...")
         try:
@@ -511,33 +622,10 @@ class Browser:
             logger.error(f"Safari 浏览器初始化失败: {e}")
             raise RuntimeError(f"Safari 浏览器初始化失败: {e}")
 
-    def _open_new_tab_if_needed(self):
-        if not self._attached_existing_browser or self._opened_attached_tab:
-            return
-        logger.info(f"复用{self._chromium_browser_name()}：沿用当前标签页，不额外新开标签")
-        self._opened_attached_tab = True
-        return
-        try:
-            self.driver.switch_to.new_window("tab")
-            self._opened_attached_tab = True
-            logger.info(f"复用{self._chromium_browser_name()}：已打开新标签页")
-            return
-        except Exception:
-            pass
-        try:
-            existing_handles = list(self.driver.window_handles)
-            self.driver.execute_script("window.open('about:blank', '_blank');")
-            new_handles = list(self.driver.window_handles)
-            if len(new_handles) > len(existing_handles):
-                self.driver.switch_to.window(new_handles[-1])
-                self._opened_attached_tab = True
-                logger.info(f"复用{self._chromium_browser_name()}：已通过脚本打开新标签页")
-        except Exception as e:
-            logger.warning(
-                f"复用{self._chromium_browser_name()}打开新标签页失败，将使用当前标签页: {e}"
-            )
-
     def _bind_task_window(self):
+        if self._keep_task_tab and self._task_window_handle is not None:
+            self._ensure_task_window()
+            return
         if not self.driver:
             self._task_window_handle = None
             return
@@ -547,6 +635,11 @@ class Browser:
             self._task_window_handle = None
 
     def _ensure_task_window(self):
+        if self._keep_task_tab:
+            # Never adopt another tab if the original login tab disappears.
+            if not self.task_window_open():
+                raise RuntimeError("原任务标签页已关闭或不可用，请在工作台检查任务状态")
+            return
         if not self.driver:
             return
         try:
@@ -583,7 +676,7 @@ class Browser:
                     pass
 
     def adopt_latest_window(self) -> bool:
-        if not self.driver:
+        if self._keep_task_tab or not self.driver:
             return False
         try:
             handles = list(self.driver.window_handles)
@@ -606,15 +699,77 @@ class Browser:
     def is_session_alive(self) -> bool:
         if not self.driver:
             return False
+        if self._keep_task_tab:
+            return self.task_window_open()
         try:
             _ = self.driver.current_url
             return True
         except Exception:
             return False
 
+    def task_window_open(self) -> bool:
+        """Check the original window without focusing a tab or reading the login form."""
+        if not self.driver:
+            return False
+        try:
+            handles = self.driver.window_handles
+            if self._keep_task_tab:
+                return (self._task_window_handle in handles
+                        and self.driver.current_window_handle == self._task_window_handle)
+            return self._task_window_handle in handles if self._task_window_handle else bool(handles)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_new_tab(address: str) -> bool:
+        return address in ("chrome://newtab", "chrome://new-tab-page", "chrome://new-tab-page-third-party",
+                           "chrome-search://local-ntp") or address.startswith("chrome-search://local-ntp/")
+
+    @staticmethod
+    def _blank_url_reason(url: str) -> Optional[str]:
+        address = (url or "").split("#", 1)[0].split("?", 1)[0].rstrip("/").lower()
+        if address in ("", "about:blank", "data:,"):
+            return "空白地址"
+        if address.startswith("chrome-error:"):
+            return "浏览器加载错误"
+        if Browser._is_new_tab(address):
+            return "Chrome 新标签页"
+        return None
+
+    @staticmethod
+    def is_blank_url(url: str) -> bool:
+        return Browser._blank_url_reason(url) is not None
+
+    def _boss_page_issue(self) -> Optional[str]:
+        """Classify only the assigned tab. Do not log URLs or login page contents."""
+        if not self.task_window_open():
+            return "原标签页不可用"
+        try:
+            current = self.driver.current_url
+            if not self.is_boss_url(current):
+                return self._blank_url_reason(current)
+            empty = self.driver.execute_script("""
+                if (document.readyState !== 'complete') return false;
+                if (document.body?.innerText?.trim()) return false;
+                return ![...document.querySelectorAll('form, input, iframe, button, canvas, img, video')]
+                    .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+            """)
+            return "官网文档为空" if empty is True else None
+        except Exception:
+            return "暂时无法读取标签页"
+
+    def boss_page_blank(self) -> bool:
+        reason = self._boss_page_issue()
+        if reason and reason != self._last_blank_reason:
+            logger.info("BS 页面未显示，{}", reason)
+        self._last_blank_reason = reason
+        return reason is not None
+
     def ensure_session(self) -> bool:
         if self.is_session_alive():
             return True
+        if self._keep_task_tab:
+            return False
         logger.warning("浏览器会话不可用，尝试重建...")
         try:
             self.close()
@@ -639,12 +794,34 @@ class Browser:
         if not self.is_liepin_url(self.get_current_url()):
             self.open_url("https://www.liepin.com/user/login")
 
-    def open_url(self, url: str):
-        if not self.ensure_session():
-            raise RuntimeError("浏览器会话初始化失败")
-        self._open_new_tab_if_needed()
-        self._bind_task_window()
+    def boss_entry_settling(self) -> bool:
+        """A freshly rendered page can still leave the tab before it is usable."""
+        return time.monotonic() < self._boss_entry_ready_after
+
+    def open_url(self, url: str, *, manual_login: bool = False):
+        if manual_login and not (self._keep_task_tab and self.browser_type == "chrome" and url == boss.LOGIN_URL):
+            raise ValueError("仅支持在 BS 专用窗口打开登录页")
+        if not self._keep_task_tab:
+            if not self.ensure_session():
+                raise RuntimeError("浏览器会话初始化失败")
+            self._bind_task_window()
         self._ensure_task_window()
+        first = self._first_navigation
+        self._first_navigation = False
+        detail = boss.matches_job_url(url, boss.job_id_from_url(url))
+        boss_entry = self._keep_task_tab and self.browser_type == "chrome" and (
+            url in (boss.HOME_URL, boss.LOGIN_URL) or (first and detail)
+        )
+        if boss_entry:
+            # Only the first load is automatic. A user can explicitly open the
+            # sign-in page again on the original empty tab. Check at dispatch
+            # time so a login or verification page is never intentionally replaced.
+            current = self.driver.current_url
+            if not first and not (manual_login and not self.boss_login_opened):
+                return
+            if not (current in ("about:blank", "data:,") or self._is_new_tab(current.rstrip("/"))):
+                return
+            self.boss_login_opened = url == boss.LOGIN_URL
         logger.info(f"正在打开URL: {url}")
 
         if self._liepin:
@@ -673,6 +850,12 @@ class Browser:
         except TimeoutException:
             if not self.is_boss_url(self.driver.current_url):
                 raise
+        finally:
+            if boss_entry:
+                # Previously observed returns within five seconds of loading.
+                # Delay accepting a positive login signal, never the navigation
+                # itself, a verification prompt, or the user's Stop action.
+                self._boss_entry_ready_after = time.monotonic() + 6.0
         if self.is_boss_url(url):
             try:
                 WebDriverWait(self.driver, min(self.wait_timeout, 5)).until(
@@ -681,7 +864,8 @@ class Browser:
             except TimeoutException as exc:
                 raise RuntimeError("BS 页面未能打开，请在浏览器中检查页面") from exc
         self._bind_task_window()
-        self.random_delay(1, 2)
+        if not detail:
+            self.random_delay(1, 2)
 
     @staticmethod
     def is_boss_url(url: str) -> bool:
@@ -1018,11 +1202,6 @@ class Browser:
             try:
                 if self._attached_existing_browser:
                     # 不关闭用户已有Chrome，仅断开自动化连接。
-                    if self._opened_attached_tab:
-                        try:
-                            self.driver.close()
-                        except Exception:
-                            pass
                     try:
                         self.driver.service.stop()
                     except Exception:
@@ -1033,7 +1212,6 @@ class Browser:
                 pass
             self.driver = None
             self._attached_existing_browser = False
-            self._opened_attached_tab = False
             self._task_window_handle = None
             logger.info("浏览器已关闭")
         self._cleanup_ephemeral_profile()

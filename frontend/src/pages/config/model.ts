@@ -1,3 +1,4 @@
+import { apiFetch } from '../../apiFetch'
 export type { JobPreset as Preset } from '../../types'
 import type { JobPreset as Preset } from '../../types'
 
@@ -29,6 +30,7 @@ export interface AppConfig {
     min_score: number
     delay_between: Limits
     greeting: string
+    boss_saved_greeting?: string
     resume_file: string
     auto_greet: boolean
     ai: { enabled: boolean; max_message_length: number }
@@ -49,15 +51,21 @@ export function emptyPreset(city?: string): Preset {
 
 export function normalizePreset(job: Preset): Preset {
   return {
-    ...job,
+    id: job.id,
     name: job.name.trim(),
     city_name: job.city_name.trim(),
     keywords: parseList(job.keywords).join('\n'),
   }
 }
 
+export function cityError(city: string) {
+  if (!city.trim()) return '请填写城市'
+  if (/[,，、;；/|｜]/.test(city)) return '每个方案只能填写一个城市。其他城市请另建方案。'
+  return ''
+}
+
 export function validPreset(job: Preset) {
-  return Boolean(job.name.trim() && job.city_name.trim() && parseList(job.keywords).length)
+  return Boolean(job.name.trim() && !cityError(job.city_name) && parseList(job.keywords).length)
 }
 
 export function normalizeSearch(search: AppConfig['search']) {
@@ -98,6 +106,12 @@ export function fromServer(config: AppConfig): AppConfig {
   }
 }
 
+export async function readSettings(signal?: AbortSignal) {
+  const response = await apiFetch(api + 'config', { signal, cache: 'no-store' })
+  if (!response.ok) throw new Error()
+  return fromServer(await response.json())
+}
+
 export function rangeError(pair: Limits, allowNoMaximum = false) {
   if ([pair.min, pair.max].some(value => !isWhole(value))) return '请填写非负整数'
   if ((!allowNoMaximum || pair.max > 0) && pair.min > pair.max) return '下限不能高于上限'
@@ -106,12 +120,47 @@ export function rangeError(pair: Limits, allowNoMaximum = false) {
 
 export const isWhole = (n: number) => Number.isSafeInteger(n) && n >= 0
 
-export function invalidTab({ search, filter, apply }: AppConfig): Tab | null {
-  if (!search.job_presets.every(validPreset)) return 'search'
+export function invalidSettings({ filter, apply }: AppConfig): 'filter' | 'apply' | null {
   if (rangeError(filter.salary_range, true) || rangeError(filter.experience)) return 'filter'
   if (!isWhole(apply.daily_limit) || !isWhole(apply.min_score) || apply.min_score > 100 ||
       rangeError(apply.delay_between) || !isWhole(apply.ai.max_message_length) || apply.ai.max_message_length < 1) {
     return 'apply'
   }
   return null
+}
+
+export const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b)
+
+type Fields = Record<string, unknown>
+const group = (value: unknown): value is Fields =>
+  !!value && typeof value === 'object' && !Array.isArray(value)
+
+// Diff individual fields, including range bounds and keyword lists. Lists
+// replace one another as units. Search and resume uploads save independently.
+function changedFields(current: Fields, saved: Fields): Fields {
+  const changes: Fields = {}
+  for (const [key, value] of Object.entries(current)) {
+    const previous = saved[key]
+    if (group(value) && group(previous)) {
+      const nested = changedFields(value, previous)
+      if (Object.keys(nested).length) changes[key] = nested
+    } else if (differs(value, previous)) changes[key] = value
+  }
+  return changes
+}
+
+export function settingsEdits(current: AppConfig, saved: AppConfig) {
+  const { resume_file: _resume, boss_saved_greeting: _preview, ...apply } = current.apply
+  return changedFields({ filter: current.filter, apply }, { filter: saved.filter, apply: saved.apply })
+}
+
+export function restoreEdits<T extends object>(base: T, changes?: Fields): T {
+  const merged = { ...base }
+  for (const key of Object.keys(base) as (keyof T & string)[]) {
+    if (!changes || !Object.hasOwnProperty.call(changes, key)) continue
+    const value = changes[key]
+    const original = base[key]
+    merged[key] = (group(original) && group(value) ? restoreEdits(original, value) : value) as T[typeof key]
+  }
+  return merged
 }

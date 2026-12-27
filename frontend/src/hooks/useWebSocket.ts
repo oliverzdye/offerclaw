@@ -1,3 +1,4 @@
+import { apiFetch } from '../apiFetch'
 import { useEffect, useState } from 'react'
 import { useStats } from '../contexts/StatsContext'
 import type { LogEntry } from '../types'
@@ -14,10 +15,11 @@ export function useWebSocket() {
     let backoff = 1500
     const controller = new AbortController()
     let revision = 0
+    let starting = false
     async function restore() {
       const snapshot = ++revision
       try {
-        const response = await fetch(import.meta.env.BASE_URL + 'api/task/status', {signal: controller.signal})
+        const response = await apiFetch(import.meta.env.BASE_URL + 'api/task/status', {signal: controller.signal})
         if (!response.ok) return
         const data = await response.json()
         if (snapshot === revision && Array.isArray(data.logs)) setLogs(data.logs)
@@ -48,7 +50,17 @@ export function useWebSocket() {
             revision++
             setLogs(prev => [...prev.slice(-99), data])
           }
-          if (type === 'stats_update' && data) receive(data)
+          if (type === 'stats_update' && data) {
+            // queue_task clears the server log on each start. Drop the old
+            // task's stop message here too, including any in-flight restore.
+            const nextStarting = data.task_running && data.task_phase === 'starting'
+            if (nextStarting && !starting) {
+              revision++
+              setLogs([])
+            }
+            starting = nextStarting
+            receive(data)
+          }
           if (type === 'login_required' || type === 'login_resolved') void refreshStats()
         } catch { /* Ignore incomplete messages. */ }
       }

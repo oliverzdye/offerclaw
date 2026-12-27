@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from src.ai_assistant import ApplyAIAssistant
-from src.boss_local_state import classify_chat_button, resume_delivery_confirmed
+from src.boss_local_state import DEFAULT_GREETING, LEGACY_GREETING, classify_chat_button
 from src.job_applier import JobApplier
 from src.database import Database
 
@@ -16,13 +16,6 @@ class BossLocalStateTests(unittest.TestCase):
         self.assertEqual(classify_chat_button("继续沟通"), "contacted")
         self.assertEqual(classify_chat_button("立即沟通"), "new")
         self.assertEqual(classify_chat_button("已下线"), "unavailable")
-
-    def test_resume_requires_visible_delivery_evidence(self):
-        self.assertFalse(resume_delivery_confirmed("附件简历", ""))
-        self.assertFalse(resume_delivery_confirmed("发送简历", ""))
-        self.assertTrue(resume_delivery_confirmed("已发送简历", ""))
-        self.assertTrue(resume_delivery_confirmed("", "简历发送成功"))
-
 
 class GreetingCostTests(unittest.TestCase):
     def test_review_preview_does_not_call_model(self):
@@ -57,14 +50,17 @@ class GreetingCostTests(unittest.TestCase):
         self.assertEqual(queue[0]["_ai_message"], "您好，我对这个职位很感兴趣。")
         applier.ai_assistant.generate_message.assert_not_called()
 
-    def test_resume_check_ignores_generic_page_html(self):
+    def test_bs_uses_only_template_and_retires_the_default_attachment_message(self):
         applier = JobApplier.__new__(JobApplier)
-        applier.browser = SimpleNamespace(
-            execute_script=Mock(return_value={"chat": "附件简历", "toast": ""}),
-            get_page_source=Mock(return_value="附件简历已发送"),
-        )
-        self.assertFalse(applier._page_contains_resume_sent_tokens())
-        applier.browser.get_page_source.assert_not_called()
+        applier.platform = "boss"
+        applier.apply_config = {"ai": {"enabled": True}, "auto_greet": True}
+        applier.ai_assistant = SimpleNamespace(generate_message=Mock(return_value="AI 招呼"))
+        self.assertEqual(applier._resolve_greeting({}), DEFAULT_GREETING)
+        self.assertEqual(applier._resolve_greeting({"_ai_message": LEGACY_GREETING}), DEFAULT_GREETING)
+        applier.apply_config["greeting"] = "自定义内容"
+        self.assertEqual(applier._resolve_greeting({}), "自定义内容")
+        self.assertEqual(applier._resolve_greeting({"_reviewed_greeting": "用户确认"}), "用户确认")
+        applier.ai_assistant.generate_message.assert_not_called()
 
     def test_model_usage_is_counted_per_response(self):
         assistant = ApplyAIAssistant({"apply": {"ai": {"enabled": False}}})
@@ -98,14 +94,13 @@ class GreetingCostTests(unittest.TestCase):
         applier._set_skip_reason = Mock()
         applier.dry_run = False
         applier.require_configured_resume = False
-        applier.BOSS_CHAT_BUTTON_SELECTOR = "button"
+        applier.wait_for_boss_button = Mock(return_value=("contacted", SimpleNamespace(text="继续沟通")))
         applier.browser_actions = SimpleNamespace(
             run_checked=Mock(), run=Mock(return_value={"ok": True})
         )
         applier.browser = SimpleNamespace(
             get_current_url=Mock(return_value="https://www.zhipin.com/job_detail/j1.html"),
             get_page_source=Mock(return_value=""),
-            wait_for_clickable=Mock(return_value=SimpleNamespace(text="继续沟通")),
         )
         status = applier._apply_job_boss({
             "job_id": "j1", "title": "产品经理", "company": "公司", "url": "https://www.zhipin.com/job_detail/j1.html"

@@ -23,17 +23,16 @@ apply:
     max: 120
     min: 60
   dry_run: false
-  greeting: "您好，我对这个职位很感兴趣，欢迎查看我的附件简历。"
+  greeting: "您好，我对这个职位很感兴趣。"
   hourly_limit: 20
   job_timeout_seconds: 420
   liepin_batch_limit: 10
   liepin_max_consecutive_failures: 2
   min_score: 40
-  require_confirmation: false
+  # 首次使用命令行时逐条确认，避免复制示例后直接联系招聘方。
+  require_confirmation: true
   resume_file: ""
-  boss_use_common_greeting: false
-  boss_common_greeting_index: 0
-  boss_select_resume_before_greeting: false
+  # BS 未设置自定义招呼语时优先使用聊天页的第一条常用语，仅发送招呼语。
   review_limit: 5
   same_company_limit: 1
 browser:

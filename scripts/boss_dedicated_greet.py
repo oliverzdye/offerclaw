@@ -15,7 +15,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.boss_local_state import BossSecurityStop, classify_chat_button, matches_job_url, stop_kind
+from src.boss_local_state import (
+    AMBIGUOUS_BUTTON, JOB_ID_PATTERN, NO_BUTTON, BossSecurityStop, job_id_from_url, matches_job_url, stop_kind,
+)
 from src.browser import Browser
 from src.database import Database
 from src.job_applier import JobApplier
@@ -48,8 +50,6 @@ def load_config() -> dict:
     config["browser"]["attach_fallback_to_managed"] = False
     config["browser"]["remote_debugging_port"] = 9333
     config["browser"]["user_data_dir"] = "data/chrome_live_profile"
-    config.setdefault("apply", {})["boss_use_common_greeting"] = True
-    config["apply"]["boss_common_greeting_index"] = 0
     config.setdefault("filter", {}).setdefault("salary_range", {})["min"] = 50
     return config
 
@@ -58,8 +58,7 @@ def normalize_job_id(job: Dict) -> str:
     job_id = str(job.get("job_id") or "").strip()
     if job_id:
         return job_id
-    match = re.search(r"/job_detail/([A-Za-z0-9_-]+)\.html", str(job.get("url") or ""))
-    return match.group(1) if match else ""
+    return job_id_from_url(job.get("url"))
 
 
 def normalize_title(text: str) -> str:
@@ -233,7 +232,7 @@ def job_matches_filters(base_config: dict, job: Dict, city_name: str = "", keywo
 
 def click_visible_job_card(applier: JobApplier, job: Dict) -> bool:
     job_id = normalize_job_id(job)
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+    if not re.fullmatch(JOB_ID_PATTERN, job_id):
         return False
     links = applier.browser.find_elements_safe(By.CSS_SELECTOR, f'a[href*="/job_detail/{job_id}.html"]')
     targets = [
@@ -292,19 +291,13 @@ def contact_job(
 
     if wrong_job():
         return "skipped"
-    chat_btn = applier.browser.wait_for_clickable(
-        by=By.CSS_SELECTOR,
-        selector=applier.BOSS_CHAT_BUTTON_SELECTOR,
-        timeout=8,
-        unique=True,
-    )
-    applier.ensure_boss_access()
+    state, chat_btn = applier.wait_for_boss_button(job_id)
     if wrong_job():
         return "skipped"
-    if not chat_btn:
-        return failed("未找到可点击的沟通按钮")
-
-    state = classify_chat_button(chat_btn.text)
+    if state == "missing":
+        return failed(NO_BUTTON)
+    if state == "ambiguous":
+        return failed(AMBIGUOUS_BUTTON)
     if state != "new":
         if state == "contacted":
             db.update_status(job_id, "chatting")
@@ -321,25 +314,28 @@ def contact_job(
     applier.ensure_boss_access()
     if wrong_job():
         return "skipped"
-    if applier._check_stopped() or classify_chat_button(chat_btn.text) != "new" or not db.reserve_boss_contact(job):
+    if (not applier.remember_boss_detail(job) or not applier.boss_button_still_ready(job_id, chat_btn)
+            or not db.reserve_boss_contact(job)):
         summary["skipped_state"] += 1
         return "skipped"
     summary["unconfirmed"] = summary.get("unconfirmed", 0) + 1
+    confirmed = False
     reason = "开聊或招呼语发送结果待核实，请查看 BOSS 聊天记录"
     try:
         # Use the verified element once. A second lookup may target another job.
         chat_btn.click()
         applier.ensure_boss_access()
-        time.sleep(3)
+        matched = applier.wait_for_boss_chat(job)
         applier.ensure_boss_access()
-        matched = applier.boss_chat_matches(job)
-        applier.ensure_boss_access()
-        attempted = matched and not applier._check_stopped() and applier._send_boss_common_greeting(job)
+        confirmed = (matched and not applier._check_stopped()
+                     and applier._send_greeting(job, applier._resolve_greeting(job, allow_ai=False)))
         applier.ensure_boss_access()
     except BossSecurityStop as exc:
+        confirmed = False
         reason = f"{exc} {reason}"
         raise
     except Exception as exc:
+        confirmed = False
         try:
             applier.ensure_boss_access()
         except BossSecurityStop:
@@ -348,12 +344,16 @@ def contact_job(
             pass
         raise ContactUnconfirmed(reason) from exc
     finally:
-        db.log_action(job_id, "apply", "unconfirmed", reason)
+        if not confirmed:
+            db.log_action(job_id, "apply", "unconfirmed", reason)
 
-    if not attempted:
+    if not confirmed:
         raise ContactUnconfirmed(reason)
-    # A quick-reply click is neither a delivery receipt nor a sent resume.
-    return "unconfirmed"
+    db.update_status(job_id, "applied")
+    db.log_action(job_id, "apply", "success", "已确认招呼语发出")
+    summary["unconfirmed"] -= 1
+    summary["contacted"] = summary.get("contacted", 0) + 1
+    return "success"
 
 
 def restore_page_position(applier: JobApplier, page_url: str, round_index: int):
@@ -417,7 +417,7 @@ def process_current_job_page(
     restore_page_position(applier, page_url, 0)
 
     for round_index in range(max_scroll_rounds):
-        if summary["unconfirmed"] >= MAX_CONTACTS:
+        if (summary["contacted"] + summary["unconfirmed"]) >= MAX_CONTACTS:
             return
 
         current_url = applier.browser.get_current_url() or ""
@@ -446,7 +446,7 @@ def process_current_job_page(
         for job in candidates:
             seen_on_page.add(job["job_id"])
             contact_job(applier, db, job, summary)
-            if summary["unconfirmed"] >= MAX_CONTACTS:
+            if (summary["contacted"] + summary["unconfirmed"]) >= MAX_CONTACTS:
                 return
             restore_page_position(applier, page_url, round_index)
             time.sleep(1)
@@ -512,7 +512,7 @@ def main() -> int:
 
         for city_name, city_code in CITIES:
             for keyword in KEYWORDS:
-                if summary["unconfirmed"] >= MAX_CONTACTS:
+                if (summary["contacted"] + summary["unconfirmed"]) >= MAX_CONTACTS:
                     break
                 search_url = (
                     "https://www.zhipin.com/web/geek/jobs"
@@ -531,7 +531,7 @@ def main() -> int:
                     max_scroll_rounds=12,
                 )
 
-        if summary["unconfirmed"] < MAX_CONTACTS:
+        if (summary["contacted"] + summary["unconfirmed"]) < MAX_CONTACTS:
             logger.info("处理推荐职位页")
             summary["recommend_processed"] = True
             process_current_job_page(

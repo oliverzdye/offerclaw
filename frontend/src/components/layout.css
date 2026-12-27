@@ -13,6 +13,9 @@
 .jump-trigger:hover,.guide-trigger:hover {color:var(--accent-primary)}
 .phase-label i,.rail nav a i {width:8px;height:8px;border-radius:50%;background:var(--text-tertiary)}
 .phase-label[data-active=true] i,.rail nav a i {background:var(--accent-primary);box-shadow:0 0 10px var(--accent-primary-glow)}
+.phase-label[data-attention=true] i {background:var(--accent-warning);box-shadow:none}
+.phase-label:hover,.rail-summary a:hover {color:var(--accent-primary)}
+.workspace-notice {display:none}
 .account-id {position:relative;gap:6px;min-width:0}
 .account-id span {max-width:22vw;font-size:13px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .account-id small {position:absolute;top:100%;right:0;font-size:12px;background:var(--bg-elevated);padding:6px;border-radius:6px;white-space:nowrap}
@@ -22,6 +25,8 @@
 .rail-summary strong {display:block;font-size:15px;font-weight:550;color:var(--text-primary);margin:3px 0 12px}
 .rail-summary dl div {display:flex;justify-content:space-between;margin-top:4px;color:var(--text-secondary)}
 .rail-summary dd {font-weight:550;color:var(--text-primary);font-variant-numeric:tabular-nums}
+.rail-summary a {text-decoration:underline;text-decoration-color:var(--border-strong);text-underline-offset:3px}
+.rail-summary .rail-warning :is(a,dd) {color:var(--accent-warning)}
 .rail nav {display:grid;gap:4px;padding:8px;border-top:1px solid var(--border-default)}
 .rail nav a {position:relative;border:1px solid transparent;border-radius:12px;padding:12px;transition:background .15s,color .15s}
 .rail nav a svg {width:17px;height:17px}
@@ -49,6 +54,8 @@
 .journey-guide strong {display:block;margin-bottom:4px;font-size:15px;color:var(--text-primary)}
 .journey-guide svg {margin-left:auto}
 @media(max-width:1080px) {
+  .workspace-notice {display:flex;align-items:center;gap:7px;color:var(--accent-warning);background:var(--accent-warning-light);font-size:13px;padding:12px;border-radius:var(--radius-md);margin-bottom:16px}
+  .workspace-notice span {margin-left:auto;flex:none;font-weight:550}
   .workspace-content {grid-template-columns:200px minmax(0,1fr);gap:16px;padding:18px 16px 42px}
   .rail-summary {margin:12px;padding:12px}
   .header-inner {gap:12px;padding-inline:16px}
@@ -73,4 +80,9 @@
   .rail nav a small,.rail nav a i {position:absolute;top:4px;left:calc(50% + 6px);font-size:10px;min-width:17px;line-height:17px;padding:0 4px;box-shadow:0 0 0 2px var(--bg-base)}
   .rail nav a i {min-width:0;padding:0;top:7px;left:calc(50% + 9px)}
   .page-area {padding:22px 16px calc(var(--mobile-nav-height) + 26px)}
+}
+@media(max-width:350px) {
+  .header-inner {padding-inline:10px 6px}
+  .account-id span {max-width:21vw}
+  .account-id {margin-left:2px}
 }

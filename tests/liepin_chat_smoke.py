@@ -42,7 +42,7 @@ class LiepinChatSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.browser = Browser(delivery_config({"search": {"platform": "liepin"},
-                                               "apply": {"greeting": "demo"}}))
+                                               "apply": {"greeting": "demo"}}, visible=False))
         cls.browser.init_driver()
         cls.addClassCleanup(cls.browser.close)
 

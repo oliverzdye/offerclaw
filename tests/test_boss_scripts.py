@@ -45,18 +45,24 @@ class BossScriptTests(unittest.TestCase):
         self.browser = self.applier.browser = Mock(driver=None)
         self.browser.get_page_source.return_value = "职位详情"
         self.browser.get_current_url.return_value = "https://www.zhipin.com/job_detail/sample.html"
-        self.browser.wait_for_clickable.return_value = self.button
+        self.read_button = self.enterContext(patch("src.boss_local_state.read_chat_button",
+                                                    return_value=("new", self.button)))
+        self.applier.boss_logged_in = Mock(return_value=True)
+        self.applier._current_job_deadline = None
+        self.applier.human_like_config = {}
         self.applier.dry_run = self.applier.require_confirmation = False
         self.applier.search_config = {}
+        self.applier.platform = "boss"
+        self.applier.apply_config = {"greeting": "已核对模板"}
         self.applier._should_stop = False
         self.applier.boss_chat_matches = Mock(return_value=True)
-        self.applier._send_boss_common_greeting = Mock(return_value=True)
+        self.applier._send_greeting = Mock(return_value=True)
         self.card = self.enterContext(patch.object(greet, "click_visible_job_card", return_value=True))
 
     def contact(self):
         return greet.contact_job(self.applier, self.db, self.job, self.summary)
 
-    def assert_no_replay(self):
+    def assert_no_replay(self, status="unconfirmed"):
         self.assertTrue(self.db.is_applied("sample"))
         self.browser.get_page_source.return_value = "职位详情"
         self.assertEqual(self.contact(), "skipped")
@@ -64,82 +70,88 @@ class BossScriptTests(unittest.TestCase):
         self.button.click.assert_called_once()
         with closing(sqlite3.connect(self.db.db_path)) as connection:
             rows = connection.execute("SELECT result FROM apply_logs WHERE action='apply'").fetchall()
-        self.assertEqual(rows, [("unconfirmed",)])
-        self.assertEqual(self.summary["unconfirmed"], 1)
+        self.assertEqual(rows, [(status,)])
+        self.assertEqual(self.summary["unconfirmed"], int(status=="unconfirmed"))
 
     def test_continue_skips_chat_and_records_contact(self):
         self.button.text = "继续沟通"
+        self.read_button.return_value = ("contacted", self.button)
         self.assertEqual(self.contact(), "skipped")
         self.assertTrue(self.db.is_applied("sample"))
         self.assertEqual(self.summary["skipped_existing"], 1)
         self.button.click.assert_not_called()
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
 
     def test_challenge_while_waiting_is_not_a_missing_button(self):
-        def wait(**_):
+        def wait(_):
             self.browser.get_page_source.return_value = "安全验证"
+            return "missing", None
 
-        self.browser.wait_for_clickable.side_effect = wait
+        self.read_button.side_effect = wait
         with self.assertRaisesRegex(BossSecurityStop, "安全验证"):
             self.contact()
         self.assertEqual(self.summary["failed"], 0)
         self.assertFalse(self.db.is_applied("sample"))
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
 
-    def test_click_without_receipt_is_not_success(self):
-        self.assertEqual(self.contact(), "unconfirmed")
-        self.assertTrue(self.browser.wait_for_clickable.call_args.kwargs["unique"])
-        self.applier.boss_chat_matches.assert_called_once_with(self.job)
-        self.assert_no_replay()
-        self.applier._send_boss_common_greeting.assert_called_once_with(self.job)
+    def test_only_confirmed_greeting_is_counted_once(self):
+        self.assertEqual(self.contact(), "success")
+        self.assertEqual(self.summary["contacted"], 1)
+        self.assertEqual(self.db.get_job("sample")["status"], "applied")
+        self.assertGreaterEqual(self.read_button.call_count, 3)
+        self.assertEqual(self.applier.boss_chat_matches.call_count, 2)
+        self.applier.boss_chat_matches.assert_called_with(self.job)
+        self.assert_no_replay("success")
+        self.applier._send_greeting.assert_called_once_with(self.job, "已核对模板")
 
     def test_job_changed_while_waiting_for_button(self):
-        def change(**_):
+        def change(_):
             self.browser.get_current_url.return_value = "https://www.zhipin.com/job_detail/different.html"
-            return self.button
+            return "new", self.button
 
-        self.browser.wait_for_clickable.side_effect = change
+        self.read_button.side_effect = change
         self.assertEqual(self.contact(), "skipped")
         self.assertFalse(self.db.is_applied("sample"))
         self.button.click.assert_not_called()
 
     def test_chat_mismatch_halts_without_greeting_or_replay(self):
-        self.applier.boss_chat_matches.return_value = False
+        self.applier.wait_for_boss_chat = Mock(return_value=False)
         with self.assertRaises(greet.ContactUnconfirmed):
             self.contact()
         self.assert_no_replay()
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
 
     def test_stop_after_click_blocks_greeting(self):
         self.button.click.side_effect = self.applier.stop
         with self.assertRaises(greet.ContactUnconfirmed):
             self.contact()
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
         self.assertTrue(self.db.is_applied("sample"))
 
     def test_another_worker_claimed_job_while_waiting(self):
-        def concurrent_contact(**_):
+        def concurrent_contact(_):
+            self.read_button.side_effect = None
             self.assertTrue(self.db.reserve_boss_contact(self.job))
-            return self.button
+            return "new", self.button
 
-        self.browser.wait_for_clickable.side_effect = concurrent_contact
+        self.read_button.side_effect = concurrent_contact
         self.assertEqual(self.contact(), "skipped")
         self.button.click.assert_not_called()
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
 
     def test_missing_quick_reply_never_retries(self):
-        self.applier._send_boss_common_greeting.return_value = False
+        self.applier._send_greeting.return_value = False
         with self.assertRaises(greet.ContactUnconfirmed):
             self.contact()
         self.assert_no_replay()
-        self.applier._send_boss_common_greeting.assert_called_once_with(self.job)
+        self.applier._send_greeting.assert_called_once_with(self.job, "已核对模板")
 
     def test_lost_click_result_prevents_recontact(self):
         self.button.click.side_effect = TimeoutError()
         with self.assertRaises(greet.ContactUnconfirmed):
             self.contact()
         self.assert_no_replay()
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
 
     def test_challenge_after_chat_stops_before_quick_reply(self):
         def challenge():
@@ -149,18 +161,18 @@ class BossScriptTests(unittest.TestCase):
         with self.assertRaisesRegex(BossSecurityStop, "安全验证"):
             self.contact()
         self.assert_no_replay()
-        self.applier._send_boss_common_greeting.assert_not_called()
+        self.applier._send_greeting.assert_not_called()
 
     def test_block_after_quick_reply_is_not_success(self):
-        def block(job):
+        def block(job, greeting):
             self.browser.get_page_source.return_value = "已暂时被限制访问"
             return True
 
-        self.applier._send_boss_common_greeting.side_effect = block
+        self.applier._send_greeting.side_effect = block
         with self.assertRaisesRegex(BossSecurityStop, "限制访问"):
             self.contact()
         self.assert_no_replay()
-        self.applier._send_boss_common_greeting.assert_called_once_with(self.job)
+        self.applier._send_greeting.assert_called_once_with(self.job, "已核对模板")
 
 
 class BossScriptRunTests(unittest.TestCase):

@@ -1,10 +1,14 @@
+import { apiFetch } from '../apiFetch'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
 import { ArrowRight, CheckCircle2, ListFilter, Loader2, Search, Send, Save } from 'lucide-react'
 import { useConfirm } from '../components/Confirm'
 import { Jobs } from './config/Jobs'
 import { Delivery, Filters } from './config/Options'
-import { api, cloud, singleChannel, emptyPreset, fromServer, invalidTab, normalizeFilter, normalizeSearch, type AppConfig, type Preset, type Tab } from './config/model'
+import {
+  api, cloud, differs, emptyPreset, fromServer, invalidSettings, normalizeFilter, normalizeSearch,
+  readSettings, restoreEdits, settingsEdits, singleChannel, validPreset, type AppConfig, type Preset, type Tab,
+} from './config/model'
 import './config/config.css'
 
 const tabs = [
@@ -15,7 +19,13 @@ const tabs = [
 
 // In-memory only. Login/logout reloads the document. Never restore a draft
 // to another account, or replace a recently uploaded file with an old one.
-let pending: { owner: string; edits: Partial<AppConfig>; job: Preset | null } | null = null
+type Draft = {
+  owner: string
+  search?: AppConfig['search']
+  settings: ReturnType<typeof settingsEdits>
+  job: Preset | null
+}
+let pending: Draft | null = null
 
 export default function Config() {
   const owner = useOutletContext<string>()
@@ -26,12 +36,8 @@ export default function Config() {
   useEffect(() => {
     const abort = new AbortController()
     setFailed(false)
-    fetch(api + 'config', { signal: abort.signal, cache: 'no-store' })
-      .then(async result => {
-        if (!result.ok) throw new Error()
-        const data = fromServer(await result.json())
-        if (!abort.signal.aborted) setLoaded(data)
-      })
+    readSettings(abort.signal)
+      .then(data => { if (!abort.signal.aborted) setLoaded(data) })
       .catch(() => { if (!abort.signal.aborted) setFailed(true) })
     return () => abort.abort()
   }, [attempt])
@@ -46,20 +52,19 @@ export default function Config() {
   return <Editor key={owner} owner={owner} initial={loaded} />
 }
 
-const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b)
-
 function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
   const { ask, dialog } = useConfirm()
   const [params, setParams] = useSearchParams()
   const add = params.get('add') === '1'
+  const requested = params.get('preset')
   const routeTab = add ? 'search' : tabs.find(tab => tab.id === params.get('tab'))?.id || 'search'
   const [active, setActive] = useState<Tab>(routeTab)
   useEffect(() => setActive(routeTab), [routeTab])
   const [restored, setRestored] = useState(() => pending?.owner === owner ? pending : null)
   const [saved, setSaved] = useState(initial)
   const [config, setConfig] = useState<AppConfig>(() => ({
-    ...initial, ...restored?.edits,
-    apply: { ...initial.apply, ...restored?.edits.apply, resume_file: initial.apply.resume_file },
+    ...restoreEdits(initial, restored?.settings),
+    search: restored?.search ?? initial.search,
   }))
   const [draft, setDraft] = useState<Preset | null>(() => restored?.job ||
     (add || !config.search.job_presets.length ? emptyPreset(config.search.city_name) : null))
@@ -86,7 +91,8 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
     }
   }, [active])
 
-  const invalid = invalidTab(config)
+  const invalid = invalidSettings(config)
+  const invalidSearch = !config.search.job_presets.every(validPreset)
   const dirty = {
     search: differs(normalizeSearch(config.search), saved.search),
     filter: differs(config.filter, saved.filter),
@@ -95,22 +101,24 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
   const dirtySettings = dirty.filter || dirty.apply
   const dirtyJob = !!draft && !!(draft.name || draft.keywords || draft.city_name !== (config.search.city_name || '北京'))
   const hasDraft = dirtySettings || dirty.search || dirtyJob
+  const returnId = addedId || config.search.job_presets.find(job => job.id === requested)?.id
+  const dashboard = returnId ? '/dashboard?preset=' + encodeURIComponent(returnId) : '/dashboard'
 
   useEffect(() => {
     pending = hasDraft ? {
       owner, job: dirtyJob ? draft : null,
-      edits: {
-        ...(dirty.search && { search: config.search }),
-        ...(dirty.filter && { filter: config.filter }),
-        ...(dirty.apply && { apply: config.apply }),
-      },
+      ...(dirty.search && { search: config.search }),
+      settings: settingsEdits(config, saved),
     } : null
-  }, [owner, config, draft, dirtyJob, dirty.search, dirty.filter, dirty.apply, hasDraft])
+  }, [owner, config, saved, draft, dirtyJob, dirty.search, dirty.filter, dirty.apply, hasDraft])
 
   function openTab(tab: Tab) {
     // Switch controls before the router's deferred query string update.
     setActive(tab)
-    setParams(tab === 'search' ? {} : { tab }, { replace: true, preventScrollReset: true })
+    setParams({
+      ...(tab !== 'search' && { tab }),
+      ...(requested && { preset: requested }),
+    }, { replace: true, preventScrollReset: true })
   }
 
   function changeSearch(search: AppConfig['search'], now = false) {
@@ -129,12 +137,17 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
     setJobError(false)
     try {
       const { job_presets, default_job_preset_id } = snapshot
-      const result = await fetch(api + 'config/jobs', {
+      const result = await apiFetch(api + 'config/jobs', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ job_presets, default_job_preset_id }), keepalive: true,
       })
       if (!result.ok || !(await result.json()).success) throw new Error()
       setSaved(current => ({ ...current, search: snapshot }))
+      // New plans inherit the saved default city. Keep the raw fields while
+      // editing so a debounced save cannot remove a just-typed separator.
+      setConfig(current => current.search === search
+        ? { ...current, search: { ...snapshot, job_presets: search.job_presets } }
+        : current)
       setSavedJobs(true)
     } catch {
       setJobError(true)
@@ -144,7 +157,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
   }
 
   useEffect(() => {
-    if (busy || jobError || !dirty.search || invalid === 'search') return
+    if (busy || jobError || !dirty.search || invalidSearch) return
     if (immediate.current) {
       immediate.current = false
       void saveJobs(config.search)
@@ -175,7 +188,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
       window.removeEventListener('popstate', flush)
       document.removeEventListener('focusout', leaveFields)
     }
-  }, [config.search, dirty.search, invalid, busy, jobError])
+  }, [config.search, dirty.search, invalidSearch, busy, jobError])
 
   function discard() {
     ask({
@@ -200,20 +213,26 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
       }
       return
     }
-    const snapshot = { ...config, search: normalizeSearch(config.search), filter: normalizeFilter(config.filter) }
     setBusy('config')
     setFeedback(null)
     try {
-      const result = await fetch(api + 'config', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ config: snapshot }),
+      const changes = settingsEdits({ ...config, filter: normalizeFilter(config.filter) }, saved)
+      const result = await apiFetch(api + 'config', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: changes }),
       })
-      if (!result.ok || !(await result.json()).success) throw new Error()
-      setSaved(snapshot)
+      if (!result.ok) throw new Error()
+      const data = await result.json()
+      if (!data.success || !data.config) throw new Error()
+      const latest = fromServer(data.config)
+      setSaved(current => ({ ...latest, search: dirty.search ? current.search : latest.search }))
       // A slow response must not replace newer changes.
-      setConfig(current => current.filter === config.filter ? { ...current, filter: snapshot.filter } : current)
+      setConfig(current => ({
+        ...restoreEdits(latest, settingsEdits(current, config)),
+        search: dirty.search || current.search !== config.search ? current.search : latest.search,
+      }))
       setRestored(null)
       setFeedback('saved')
-      setJobError(false)
     } catch {
       setFeedback('failed')
     } finally {
@@ -231,7 +250,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
     try {
       const form = new FormData()
       form.append('file', file)
-      const result = await fetch(api + 'resume/upload', { method: 'POST', body: form })
+      const result = await apiFetch(api + 'resume/upload', { method: 'POST', body: form })
       const data = await result.json()
       if (!result.ok || !data.success || !data.resume_file) throw new Error()
       const withResume = (current: AppConfig) => ({ ...current, apply: { ...current.apply, resume_file: data.resume_file } })
@@ -246,14 +265,15 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
   }
 
   const status = <div className={dirtySettings ? 'cfg-job-status' : 'cfg-job-status cfg-sticky'} role="status">
-    {invalid === 'search' ? <span className="cfg-error">请补全搜索方案，修改尚未保存。</span>
+    {invalidSearch ? <span className="cfg-error">请检查搜索方案，修改尚未保存。</span>
       : jobError ? <>
           <span className="cfg-error">暂时无法保存，修改已保留。</span>
           <button className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => saveJobs(config.search)}>重试保存</button>
         </>
       : dirty.search || busy === 'jobs' ? <span className="cfg-hint">正在保存搜索方案…</span>
-      : savedJobs && (config.search.job_presets.length
-        ? <Link to={addedId ? '/dashboard?preset=' + encodeURIComponent(addedId) : '/dashboard'} className="btn btn-primary"><CheckCircle2 size={16} />岗位已保存，返回工作台<ArrowRight size={16} /></Link>
+      : savedJobs && !draft && (config.search.job_presets.length
+        ? dirtySettings ? <span className="cfg-success">搜索方案已保存</span>
+          : <Link to={dashboard} className="btn btn-primary"><CheckCircle2 size={16} />方案已保存，返回工作台<ArrowRight size={16} /></Link>
         : <span className="cfg-success">搜索方案已删除</span>)}
   </div>
 
@@ -261,13 +281,13 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
     {dialog}
     <div className="cfg-heading">
       <h1>系统配置</h1>
-      <p>{cloud ? '可在这里管理当前账号的设置。启动任务请前往本地工作台。' : '设置仅用于当前账号。保存后，下一次任务将使用新设置。'}</p>
+      <p>{cloud ? '这里可管理当前账号的设置。启动任务请前往本地工作台。' : '方案自动保存，筛选和投递设置需点击「保存配置」。'}</p>
     </div>
     <div className="card cfg-main">
       <div role="group" aria-label="配置分类" className="cfg-tabs">
         {tabs.map(({ id, label, icon: Icon }) => <button key={id} aria-pressed={active === id}
           onClick={() => openTab(id)}>
-          <Icon size={17} />{label}{dirty[id] && <span aria-hidden="true" className="cfg-dot" />}
+          <Icon size={17} />{label}{(dirty[id] || (id === 'search' && dirtyJob)) && <span aria-hidden="true" className="cfg-dot" />}
         </button>)}
       </div>
       {active === 'search' && <Jobs search={config.search} change={changeSearch} draft={draft}
@@ -277,7 +297,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
         }} />}
       {active === 'filter' && <Filters value={config.filter}
         change={filter => { setFeedback(null); setConfig(current => ({ ...current, filter })) }} />}
-      {active === 'apply' && <Delivery value={config.apply} bossReview={!singleChannel && config.search.boss_review_first !== false}
+      {active === 'apply' && <Delivery value={config.apply} saved={saved.apply} bossReview={!singleChannel && config.search.boss_review_first !== false}
         change={apply => {
           setFeedback(null)
           setConfig(current => ({ ...current, apply: { ...apply, resume_file: current.apply.resume_file } }))
@@ -292,10 +312,12 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
             : <span className="cfg-hint">暂无修改</span>}
         </div>
         {dirtySettings && <button className="btn btn-ghost btn-sm" disabled={!!busy} onClick={discard}>放弃修改</button>}
-        <button className="btn btn-primary" disabled={!!busy || (!dirtySettings && !jobError && !invalid)} onClick={save}>
-          {busy === 'config' ? <Loader2 size={17} className="animate-spin" /> : <Save size={17} />}
-          {busy === 'config' ? '正在保存' : '保存配置'}
-        </button>
+        {feedback === 'saved' && !hasDraft && !busy
+          ? <Link to={dashboard} className="btn btn-primary">返回工作台<ArrowRight size={16} /></Link>
+          : <button className="btn btn-primary" disabled={!!busy || (!dirtySettings && !invalid)} onClick={save}>
+              {busy === 'config' ? <Loader2 size={17} className="animate-spin" /> : <Save size={17} />}
+              {busy === 'config' ? '正在保存' : '保存配置'}
+            </button>}
       </footer>}
     </div>
   </div>

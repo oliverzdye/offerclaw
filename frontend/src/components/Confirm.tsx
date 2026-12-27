@@ -1,4 +1,8 @@
+import { apiFetch } from '../apiFetch'
 import { useLayoutEffect, useRef, useState } from 'react'
+import { useStats } from '../contexts/StatsContext'
+import type { Stats } from '../types'
+import { bossGreetingRule } from '../platforms'
 
 type Prompt = { title: string; detail: string; action: string; accept: () => void }
 
@@ -25,19 +29,32 @@ export function useConfirm() {
   return { ask, dialog }
 }
 
+export function progressWarning(stats: Stats) {
+  if (!stats.interrupted_task_resumable) return ''
+  const channel = stats.current_platform === 'boss' ? 'BS' : 'LP'
+  return `新任务会替换上次 ${channel} 任务的进度，已保存的岗位仍会保留。`
+}
+
 export function useDeliveryConfirm() {
   const { ask, dialog } = useConfirm()
+  const { stats } = useStats()
   const [checking, setChecking] = useState(false)
-  async function confirmDelivery(ids: number[], submit: (ids: number[], dry: boolean) => void, fail: (message: string) => void, summary?: string) {
+  async function confirmDelivery(ids: number[], submit: (ids: number[], dry: boolean) => void, fail: (message: string) => void, summary: string, boss: boolean) {
     if (!ids.length || checking) return
     setChecking(true)
     try {
-      const response = await fetch(import.meta.env.BASE_URL + 'api/config')
+      const response = await apiFetch(import.meta.env.BASE_URL + 'api/config')
       if (!response.ok) throw new Error()
-      const dry = (await response.json()).apply.dry_run === true
+      const dry = (await response.json()).apply.dry_run
+      if (typeof dry !== 'boolean') throw new Error()
+      const effect = dry ? '当前为模拟模式，不会发送消息或简历。'
+        : boss ? '工作台会在专用 Chrome 中打开职位详情，点击「立即沟通」并自动发送招呼语。' + bossGreetingRule
+          + '确认招呼语已发出后计为投递成功，不发送简历。已发出的消息无法撤回。'
+          + (ids.length > 1 ? '达到投递上限后，剩余岗位会保留在「已确认待投递」。' : '')
+        : '确认后将立即启动真实投递，可能向招聘方发送消息或简历。已发出的内容无法撤回。'
       ask({
         title: `确认${dry ? '模拟' : ''}投递 ${ids.length} 个岗位？`,
-        detail: (summary ? summary + '。' : '') + (dry ? '当前为模拟模式，不会发送消息或简历。' : '确认后将立即启动真实投递，可能向招聘方发送消息或简历。已发出的内容无法撤回。'),
+        detail: (summary ? summary + '。' : '') + progressWarning(stats) + effect,
         action: dry ? '开始模拟' : '确认投递',
         accept: () => submit(ids, dry),
       })

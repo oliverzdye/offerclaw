@@ -63,7 +63,7 @@
 .cfg-disclosure:hover {color:var(--accent-primary)}
 .cfg-disclosure .cfg-hint {font-weight:400}
 .cfg-actions {
-  display:flex;align-items:center;justify-content:flex-end;gap:16px;
+  display:flex;align-items:center;justify-content:flex-end;gap:16px;flex-wrap:wrap;
   position:sticky;bottom:var(--mobile-nav-height);z-index:3;padding:16px var(--cfg-pad);
   background:var(--bg-surface);border-top:1px solid var(--border-default);border-radius:0 0 16px 16px
 }
@@ -82,6 +82,7 @@
   .cfg-job-heading {align-items:flex-start}
   .cfg-job-heading > div {flex:1;min-width:130px}
   .cfg-job-heading > button {font-size:13px;padding-inline:11px;gap:5px}
+  .cfg-job-tools .icon-button {width:40px;min-height:40px}
   .cfg-job-status > a {width:100%}
   .cfg-grip {display:none}
   .cfg-file {padding:12px;gap:9px}
@@ -94,12 +95,16 @@
   .cfg-actions {padding-block:12px;gap:8px}
   .cfg-actions .btn {padding-inline:10px}
   .cfg-actions .btn-ghost {padding-inline:6px}
-  .cfg-actions [role=status] {margin-right:auto}
+  .cfg-actions [role=status] {margin-right:auto;font-size:13px}
+  .cfg-actions [role=status]:has(.cfg-error) {flex-basis:100%}
 }
 @container (max-width: 325px) {
   .cfg-tabs svg,.cfg-file > svg,.cfg-actions svg {display:none}
   .cfg-job-heading > div {flex-basis:100%}
   .cfg-pair {grid-template-columns:1fr}
   .cfg-job-tools .btn-sm {padding-inline:4px}
-  .cfg-job-tools .icon-button {width:30px}
+  .cfg-job-tools .icon-button {width:38px}
+  .cfg-actions {gap:6px}
+  .cfg-actions .btn {padding-inline:8px}
+  .cfg-actions .btn-ghost {padding-inline:4px}
 }

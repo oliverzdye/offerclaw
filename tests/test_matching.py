@@ -60,6 +60,17 @@ class Matching(unittest.TestCase):
             self.assertAlmostEqual(sum(p["limit"] for p in result["parts"]), result["ceiling"])
             self.assertTrue(all(0 <= p["points"] <= p["limit"] for p in result["parts"]))
 
+    def test_review_uses_all_plan_keywords_and_inclusive_score_cutoff(self):
+        self.cfg["search"].update(keywords="产品经理", match_keywords=["AI产品", "产品经理"])
+        self.cfg["apply"] = {"require_confirmation": True, "min_score": 40}
+        job = dict(self.job, title="AI产品负责人")
+        matched = JobFilter(self.cfg).filter_jobs([job, dict(self.job, title="产品运营")])
+        self.assertEqual(matched, [job])
+        self.cfg["apply"]["min_score"] = job["score"]
+        self.assertEqual(JobFilter(self.cfg).filter_jobs([job]), [job])
+        self.cfg["apply"]["min_score"] += 0.1
+        self.assertEqual(JobFilter(self.cfg).filter_jobs([job]), [])
+
     def test_extract_documents_and_missing_text(self):
         import pymupdf
         with tempfile.TemporaryDirectory() as folder:

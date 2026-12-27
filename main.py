@@ -57,7 +57,8 @@ def run_once(config: dict, debug: bool = False) -> str | None:
     logger.info("=" * 50)
     db = Database()
     liepin = _is_liepin(config)
-    browser = Browser(public_search_config(config) if liepin else config)
+    browser = Browser(public_search_config(
+        config, profile_dir="data/liepin_search_profile") if liepin else config)
     job_filter = JobFilter(config)
     applier = JobApplier(config, browser, db)
     try:

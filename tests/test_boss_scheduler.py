@@ -1,10 +1,23 @@
 """Exercise CLI stop handling without a browser, a live scheduler, or disk writes."""
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
 
 import main
+from src.job_applier import JobApplier
 from src.boss_local_state import BLOCKED, LOGIN, NO_BUTTON, UNCONFIRMED, VERIFY, BossSecurityStop
+
+
+class CliDefaultsTests(unittest.TestCase):
+    def test_first_cli_run_requires_explicit_confirmation(self):
+        cfg = main.load_config(Path(__file__).resolve().parents[1] / "config/config.example.yaml")
+        worker = JobApplier.__new__(JobApplier)
+        worker.require_confirmation = cfg["apply"]["require_confirmation"]
+        with patch("builtins.input", side_effect=["", "n", "y"]):
+            self.assertFalse(worker._confirm_before_apply({}, "你好"))
+            self.assertFalse(worker._confirm_before_apply({}, "你好"))
+            self.assertTrue(worker._confirm_before_apply({}, "你好"))
 
 
 class BossSchedulerTests(unittest.TestCase):

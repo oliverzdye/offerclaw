@@ -5,6 +5,8 @@
 !backend/requirements.txt
 !backend/api.py
 !backend/cloudbase.py
+!backend/delivery_guard.py
+!backend/task_progress.py
 !config/
 !config/config.example.yaml
 !src/

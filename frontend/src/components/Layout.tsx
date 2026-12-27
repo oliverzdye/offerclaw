@@ -1,18 +1,14 @@
+import { apiFetch } from '../apiFetch'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { ArrowRight, CornerDownLeft, HelpCircle, History, LayoutDashboard, ListChecks, MapPin, Plus, Search, Settings, SlidersHorizontal, X } from 'lucide-react'
+import { AlertCircle, ArrowRight, CornerDownLeft, HelpCircle, History, LayoutDashboard, ListChecks, ListFilter, MapPin, Plus, Search, Settings, SlidersHorizontal, X } from 'lucide-react'
 import { Logout } from './Account'
 import { Brand } from './Brand'
+import { taskPhase } from '../taskStatus'
 import { useStats } from '../contexts/StatsContext'
+import { cloud } from '../pages/config/model'
 import type { JobPreset } from '../types'
 import './layout.css'
-
-const phaseLabels: Record<string, string> = {
-  idle: '准备就绪', starting: '任务启动中', authenticating: '正在检查登录状态', waiting_login: '等待登录',
-  searching: '正在搜索', review_pending: '等待人工确认', applying_approved: '处理已确认事项',
-  applying: '正在投递', paused: '任务已暂停', stopped: '任务已停止', completed: '任务已完成',
-  interrupted: '任务已中断', running: '任务执行中', waiting_verification: '等待安全验证',
-}
 
 const sections = [
   { path: '/dashboard', label: '工作台', icon: LayoutDashboard },
@@ -22,8 +18,10 @@ const sections = [
 ]
 const destinations = [
   ...sections, { path: '/config?add=1', label: '添加搜索方案', icon: Plus },
-  { path: '/config?tab=apply', label: '调整处理方式', icon: SlidersHorizontal },
-  { path: '/history?status=approved', label: '已确认待提交', icon: ListChecks },
+  { path: '/config?tab=filter', label: '筛选规则', icon: ListFilter },
+  { path: '/config?tab=apply', label: '投递配置 · 简历与招呼语', icon: SlidersHorizontal },
+  { path: '/history?status=unconfirmed', label: '待核实记录', icon: AlertCircle },
+  { path: '/history?status=approved', label: '已确认待投递', icon: ListChecks },
   { path: '/history?status=failed', label: '查看失败记录', icon: History },
 ]
 
@@ -41,25 +39,29 @@ function QuickJump({ close }: {close: () => void}) {
   }, [])
   useEffect(() => {
     const controller = new AbortController()
-    fetch(import.meta.env.BASE_URL + 'api/config', { signal: controller.signal })
+    apiFetch(import.meta.env.BASE_URL + 'api/config', { signal: controller.signal })
       .then(res => res.ok ? res.json() : Promise.reject())
       .then(data => setPlans(data.search.job_presets || []))
       .catch(() => { if (!controller.signal.aborted) setOffline(true) })
     return () => controller.abort()
   }, [])
-  const matches = [...destinations, ...plans.map(plan => ({
-    path: '/dashboard?preset=' + encodeURIComponent(plan.id), label: plan.name + ' · ' + plan.city_name, icon: MapPin,
-  }))].filter(item => item.label.toLowerCase().includes(query.trim().toLowerCase()))
+  const term = query.trim().toLowerCase()
+  const matches = [
+    ...destinations.filter(item => item.label.toLowerCase().includes(term)),
+    ...plans.filter(plan => [plan.name, plan.city_name, plan.keywords].some(value => value.toLowerCase().includes(term)))
+      .map(plan => ({path: '/dashboard?preset=' + encodeURIComponent(plan.id), label: plan.name + ' · ' + plan.city_name, icon: MapPin})),
+  ]
   useEffect(() => { document.getElementById('jump-' + active)?.scrollIntoView({block:'nearest'}) }, [active, query])
   function go(index: number) {
     if (!matches[index]) return
     navigate(matches[index].path)
     close()
+    window.scrollTo(0, 0)
   }
   return <dialog ref={dialog} className="df-dialog jump-dialog" aria-label="快速前往" onCancel={close}>
     <div className="jump-search"><Search size={19}/>
       <input role="combobox" aria-label="搜索页面或方案" aria-controls="jump-list" aria-autocomplete="list" aria-expanded
-        aria-activedescendant={matches[active] ? 'jump-' + active : undefined} placeholder="搜索页面、方案或城市" value={query}
+        aria-activedescendant={matches[active] ? 'jump-' + active : undefined} placeholder="搜索页面、方案、城市或关键词" value={query}
         onChange={e => { setQuery(e.target.value); setActive(0) }}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing || !matches.length) return
@@ -90,20 +92,23 @@ function Guide({close}:{close:()=>void}) {
   return <dialog className="df-dialog journey-guide" ref={ref} aria-label="使用指南" onCancel={close}>
     <div><h2>使用指南</h2><button className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></button></div>
     {[
-      ['/config?add=1','添加方案','填写名称和城市，保存常用的搜索条件。'],
-      ['/dashboard','运行任务','选择方案后开始任务。需要登录时，在打开的窗口中完成登录。'],
-      ['/review','确认结果','开启人工确认后，可逐条查看、选择或忽略。'],
-      ['/history','回顾进度','按日期和状态筛选记录，继续处理未完成的事项。'],
+      ['/config?add=1','添加方案','填写职位名称和城市。搜索关键词留空时，使用职位名称。'],
+      ['/config?tab=filter','调整筛选规则','设置月薪范围、偏好和排除条件，保存后生效。'],
+      ...(cloud ? [] : [['/dashboard','开始搜索','核对方案、渠道和投递方式。人工确认模式下，搜索时不会联系对方。']]),
+      ['/review',cloud ? '查看待确认' : '确认结果',cloud ? '在此查看匹配结果。请在本地工作台处理。' : '查看匹配依据，勾选同一平台的职位后再确认投递。'],
+      ['/history','核对记录',cloud ? '按日期和状态查找记录。' : '结果不明确时，先核对平台记录，再将已发出的内容标记为已投递。'],
     ].map(([to,title,desc], i) => <Link key={to} to={to} onClick={close}><b>{i+1}</b><span><strong>{title}</strong>{desc}</span><ArrowRight size={16}/></Link>)}
   </dialog>
 }
 
-export default function Layout({ email }: { email: string }) {
+export default function Layout({ email, account }: { email: string; account?: number }) {
   const { pathname } = useLocation()
   const { stats, available } = useStats()
-  const phase = available === false ? '连接中断' : phaseLabels[stats.task_phase] || '准备就绪'
+  const phase = taskPhase(stats, available)
   const [modal, setModal] = useState<'jump'|'guide'|null>(null)
-  const count = stats.pending_review_count
+  const count = available ? stats.pending_review_count : 0
+  const needsAttention = !cloud && (stats.waiting_for_login || stats.boss_check_phase || stats.task_paused || stats.interrupted_task_resumable)
+  const notice = pathname !== '/dashboard' && (available === false || (available && needsAttention))
   useEffect(() => { window.scrollTo(0, 0) }, [pathname])
   useEffect(() => {
     const shortcut = (e: KeyboardEvent) => {
@@ -122,8 +127,8 @@ export default function Layout({ email }: { email: string }) {
         <Search size={17}/><span>快速前往</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'}</kbd>
       </button>
       <button className="guide-trigger" onClick={() => setModal('guide')} aria-label="使用指南"><HelpCircle size={18}/><span>使用指南</span></button>
-      <Logout email={email}/>
-      <div className="phase-label" data-active={stats.task_running}><i/>{phase}</div>
+      <Logout email={email} account={account}/>
+      <Link className="phase-label" data-active={stats.task_running} data-attention={!!notice} to="/dashboard"><i/>{phase}</Link>
     </div></header>
     <div className="workspace-content">
       <aside className="rail">
@@ -131,8 +136,10 @@ export default function Layout({ email }: { email: string }) {
           <div>当前阶段</div>
           <strong>{phase}</strong>
           <dl>
-            <div><dt>本轮成功</dt><dd>{stats.current_session_success_count}</dd></div>
-            <div><dt>剩余待确认</dt><dd>{count}</dd></div>
+            <div><dt>本轮成功</dt><dd>{available ? stats.current_session_success_count : '—'}</dd></div>
+            <div><dt>全部待确认</dt><dd>{available ? count : '—'}</dd></div>
+            {available && stats.resumable_approved_count > 0 && <div><dt><Link to="/history?status=approved">已确认待投递</Link></dt><dd>{stats.resumable_approved_count}</dd></div>}
+            {available && stats.unconfirmed_count > 0 && <div className="rail-warning"><dt><Link to="/history?status=unconfirmed">待核实</Link></dt><dd>{stats.unconfirmed_count}</dd></div>}
           </dl>
         </section>
         <nav aria-label="主导航">
@@ -143,7 +150,12 @@ export default function Layout({ email }: { email: string }) {
           </NavLink>)}
         </nav>
       </aside>
-      <main className="page-area"><Outlet context={email}/></main>
+      <main className="page-area">
+        {notice && <Link className="workspace-notice" to="/dashboard">
+          <AlertCircle size={16}/>{phase}<span>返回工作台</span><ArrowRight size={15}/>
+        </Link>}
+        <Outlet context={email || (account ? 'account-' + account : '')}/>
+      </main>
     </div>
     {modal === 'jump' && <QuickJump close={() => setModal(null)}/>}
     {modal === 'guide' && <Guide close={() => setModal(null)}/>}

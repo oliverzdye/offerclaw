@@ -63,12 +63,6 @@ def load_config(args: argparse.Namespace) -> dict:
         config["browser"]["user_data_dir"] = "data/boss_chrome_profile"
         config["browser"]["profile_directory"] = "Default"
 
-    apply_cfg = config.setdefault("apply", {})
-    apply_cfg["boss_use_common_greeting"] = True
-    apply_cfg["boss_common_greeting_index"] = 0
-    apply_cfg["boss_select_resume_before_greeting"] = False
-    apply_cfg["auto_greet"] = True
-
     config.setdefault("filter", {}).setdefault("salary_range", {})["min"] = 50
     return config
 
@@ -315,11 +309,11 @@ def main() -> int:
                 )
             )
 
-            summary = {"unconfirmed": 0, "skipped_existing": 0, "skipped_state": 0, "failed": 0}
+            summary = {"contacted": 0, "unconfirmed": 0, "skipped_existing": 0, "skipped_state": 0, "failed": 0}
             for job in jobs:
                 if stop_flag["stop"]:
                     raise DaemonStopped()
-                if summary["unconfirmed"] >= args.max_contacts_per_round:
+                if summary["contacted"] + summary["unconfirmed"] >= args.max_contacts_per_round:
                     break
                 status = contact_job(applier, db, job, summary)
                 if status == "unconfirmed":
@@ -334,7 +328,7 @@ def main() -> int:
                 sleep_with_stop(stop_flag, 2)
 
             applier.ensure_boss_access()
-            message = f"本轮完成，{summary['unconfirmed']} 个岗位待核实，{summary['failed']} 个失败。"
+            message = f"本轮完成，已发出 {summary['contacted']} 条招呼语，{summary['unconfirmed']} 个岗位待核实，{summary['failed']} 个失败。"
             logger.info(message)
             write_state(
                 {

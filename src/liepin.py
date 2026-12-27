@@ -28,10 +28,14 @@ def liepin_search_url(keyword: str, city: str, page: int = 1) -> str:
     return "https://www.liepin.com/zhaopin/?" + urlencode(query)
 
 
-def public_search_config(config: dict) -> dict:
-    """Use an isolated browser for public listings, without the delivery profile."""
+def public_search_config(config: dict, *, profile_dir: str = "") -> dict:
+    """Use a visible, dedicated search profile isolated from the delivery profile."""
     browser = dict(config.get("browser", {}))
-    browser.update(browser_type="chrome", headless=True, use_existing_browser=False, user_data_dir="")
+    browser.update(
+        browser_type="chrome", headless=False, use_existing_browser=False,
+        user_data_dir=profile_dir, window_size=[1440, 900],
+    )
+    browser["profile_directory"] = "Default" if profile_dir else ""
     return {**config, "browser": browser}
 
 
@@ -43,10 +47,13 @@ class LiepinDeliveryPaused(RuntimeError):
     VERIFY = "请先在 LP 完成安全验证，再恢复任务。"
 
 
-def delivery_config(config: dict, *, visible: bool = False) -> dict:
-    """Keep the account's own Chrome profile across login and delivery."""
+def delivery_config(config: dict, *, visible: bool = True) -> dict:
+    """Keep the account's own Chrome profile in a visible window for login and delivery."""
     browser = dict(config.get("browser", {}))
-    browser.update(browser_type="chrome", headless=not visible, use_existing_browser=False)
+    browser.update(
+        browser_type="chrome", headless=not visible, use_existing_browser=False,
+        window_size=[1440, 900],
+    )
     return {**config, "browser": browser}
 
 

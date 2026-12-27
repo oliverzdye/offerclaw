@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -e /etc/systemd/system/mistfold-accounts.socket ]]; then
+    echo "Private installation detected. Use deploy/upgrade-private-ecs.sh." >&2
+    exit 1
+fi
 source_dir=$(cd "$(dirname "$0")/.." && pwd)
 base=/opt/autojobfind
 nginx_site=/etc/nginx/conf.d/xianshouai.conf
@@ -9,7 +13,8 @@ python3 -m venv "$base/venv"
 "$base/venv/bin/pip" install --disable-pip-version-check -r "$source_dir/requirements.txt" -r "$source_dir/backend/requirements.txt" webdriver-manager setuptools
 install -m 0644 "$source_dir/deploy/accounts.py" "$base/accounts.py"
 install -d -m 0755 "$base/public"
-install -m 0644 "$source_dir/frontend/dist/"{flight.jpg,favicon.svg} "$base/public/"
+install -m 0644 "$source_dir/frontend/dist/favicon.svg" "$base/public/"
+install -m 0644 "$source_dir/frontend/dist/assets/"index-*.css "$base/public/account.css"
 
 for service in accounts friend1 friend2; do
     identity="autojob-$service"
@@ -26,13 +31,12 @@ for service in accounts friend1 friend2; do
     else
         install -d "$app/backend" "$app/frontend"
         cp -R "$source_dir/src" "$app/"
-        cp "$source_dir/backend/auth.py" "$source_dir/backend/api.py" "$source_dir/backend/cloudbase.py" "$app/backend/"
+        cp "$source_dir/backend/auth.py" "$source_dir/backend/api.py" "$source_dir/backend/cloudbase.py" \
+           "$source_dir/backend/task_progress.py" "$source_dir/backend/delivery_guard.py" "$app/backend/"
         cp -R "$source_dir/frontend/dist" "$app/frontend/"
         install -d -m 0700 -o "$identity" -g "$identity" "$app/config" "$app/logs"
         cp "$source_dir/config/config.example.yaml" "$app/config/config.example.yaml"
-        if [[ ! -f "$app/config/config.yaml" ]]; then
-            install -m 0600 -o "$identity" -g "$identity" "$source_dir/config/config.example.yaml" "$app/config/config.yaml"
-        fi
+        # Let load_config initialize Web defaults on first use. Leave saved preferences intact.
         command="backend.cloudbase:app --port 1850${service: -1}"
         writable="$app/data $app/config $app/logs"
     fi

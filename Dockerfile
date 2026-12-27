@@ -12,7 +12,7 @@ COPY requirements.txt ./
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt -r backend/requirements.txt webdriver-manager setuptools
 COPY src/ ./src/
-COPY backend/auth.py backend/api.py backend/cloudbase.py ./backend/
+COPY backend/auth.py backend/api.py backend/cloudbase.py backend/task_progress.py backend/delivery_guard.py ./backend/
 COPY config/config.example.yaml ./config/
 COPY --from=frontend /build/dist ./frontend/dist
 EXPOSE 8000

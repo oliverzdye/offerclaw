@@ -23,7 +23,7 @@ class LiepinLoginTests(unittest.TestCase):
         self.browser.driver = self.driver
         self.browser._bind_task_window()
 
-    def test_native_chrome_with_persistent_profile_and_no_injected_scripts(self):
+    def test_chrome_uses_persistent_profile_and_stealth_options(self):
         with tempfile.TemporaryDirectory() as profile, patch(
             "src.browser.webdriver.Chrome", return_value=self.driver
         ) as chrome:
@@ -33,12 +33,17 @@ class LiepinLoginTests(unittest.TestCase):
             self.browser.init_driver()
             options = chrome.call_args.kwargs["options"]
             self.assertIn(f"--user-data-dir={profile}", options.arguments)
-            self.assertFalse(any(arg.startswith(("--user-agent", "--disable-blink-features"))
-                                 for arg in options.arguments))
+            self.assertIn("--disable-blink-features=AutomationControlled", options.arguments)
+            self.assertEqual(options.experimental_options.get("excludeSwitches"), ["enable-automation"])
+            self.driver.execute_cdp_cmd.assert_called_once()
+            command, params = self.driver.execute_cdp_cmd.call_args.args
+            self.assertEqual(command, "Page.addScriptToEvaluateOnNewDocument")
+            self.assertIn("liepin.com", params["source"])
+            self.assertIn("navigator.webdriver", params["source"])
+            self.assertIn("cdc_", params["source"])
             self.driver.get.side_effect = lambda url: setattr(self.driver, "current_url", url)
             self.browser.open_liepin_login()
             self.browser.open_liepin_login()
-            self.driver.execute_cdp_cmd.assert_not_called()
             self.driver.get.assert_called_once_with(LOGIN)
 
     def test_blank_page_does_not_force_navigation_or_reopen_chrome(self):
@@ -99,8 +104,8 @@ class LiepinLoginTests(unittest.TestCase):
         applier._random_pause = Mock()
         applier._raise_if_interrupted = Mock()
         self.driver.current_url = HOME + "zhaopin/"
-        self.driver.page_source = '<div class="job-empty">暂时没有找到符合条件的职位</div>'
-        self.driver.execute_script.side_effect = ["暂时没有找到符合条件的职位", True]
+        self.driver.page_source = '<div>非常抱歉！暂时没有合适的职位</div>'
+        self.driver.execute_script.side_effect = ["非常抱歉！暂时没有合适的职位", True]
         with patch.object(self.browser, "open_url"), patch("src.job_applier.time.sleep"):
             self.assertEqual(applier._search_jobs_liepin(), [])
 
@@ -149,8 +154,10 @@ class LiepinLoginTests(unittest.TestCase):
             applier.return_value.login.assert_not_called()
             applier.return_value.search_jobs.assert_called_once_with(1)
             browser.return_value.close.assert_called_once()
-            self.assertTrue(browser.call_args.args[0]["browser"]["headless"])
-            self.assertEqual(browser.call_args.args[0]["browser"]["user_data_dir"], "")
+            search_browser = browser.call_args.args[0]["browser"]
+            self.assertFalse(search_browser["headless"])
+            self.assertTrue(search_browser["user_data_dir"].endswith("liepin_search_profile"))
+            self.assertNotEqual(search_browser["user_data_dir"], "/delivery")
             self.assertEqual(config["browser"], {"user_data_dir": "/delivery"})
 
     def delivery_applier(self):
@@ -210,7 +217,7 @@ class LiepinLoginTests(unittest.TestCase):
             bg = Browser(delivery_config(config))
             login = Browser(delivery_config(config, visible=True))
             self.assertEqual(bg.user_data_dir, login.user_data_dir)
-            self.assertTrue(bg.browser_config["headless"])
+            self.assertFalse(bg.browser_config["headless"])
             self.assertFalse(login.browser_config["headless"])
             lock = Path(bg.user_data_dir) / "SingletonLock"
             lock.parent.mkdir(parents=True, exist_ok=True)

@@ -5,8 +5,8 @@ import re
 from contextlib import closing
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
-import pandas as pd
 from loguru import logger
+from .boss_local_state import job_id_from_url
 
 
 class Database:
@@ -34,9 +34,8 @@ class Database:
         text = str(url or "").strip()
         if not text:
             return ""
-        match = re.search(r"/job_detail/([A-Za-z0-9_-]+)\.html", text)
-        if match:
-            return match.group(1)
+        if "/job_detail/" in text:
+            return job_id_from_url(text)
         match = re.search(r"/(?:job|a)/(\d+)\.shtml", text)
         if match:
             return match.group(1)
@@ -428,6 +427,8 @@ class Database:
             conn.close()
 
     def export_to_excel(self, filepath: str, status: str = None):
+        import pandas as pd
+
         conn = self._get_conn()
         if status:
             df = pd.read_sql_query(

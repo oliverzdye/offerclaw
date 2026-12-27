@@ -1,3 +1,19 @@
+export interface TaskProgress {
+  stage: 'search' | 'delivery'
+  mode: 'review' | 'direct' | 'approved'
+  dry_run: boolean
+  keyword: string
+  city?: string
+  preset_id?: string
+  page: number
+  max_pages: number
+  completed_pages: number
+  total_pages: number
+  saved_count: number
+  remaining: number
+  resume_key?: string
+}
+
 export interface Stats {
   total_applied: number
   today_applied: number
@@ -8,10 +24,18 @@ export interface Stats {
   task_paused: boolean
   task_phase: string
   task_message: string
+  delivery_check_id?: number | null
+  task_progress?: TaskProgress | null
+  last_delivery_counts?: Record<'success' | 'dry_run' | 'unconfirmed' | 'failed' | 'skipped', number> | null
   manual_search_url?: string | null
   waiting_for_login: boolean
+  boss_check_phase?: 'login_required' | 'verification' | 'blank' | null
+  boss_session_open?: boolean
+  boss_login_page_lost?: boolean
+  boss_entry_returned?: boolean
   current_platform: 'boss' | 'liepin'
   pending_review_count: number
+  latest_pending_review_count?: number | null
   current_session_success_count: number
   resumable_approved_count: number
   interrupted_task_resumable: boolean
@@ -19,6 +43,7 @@ export interface Stats {
 
 export interface ApplyRecord {
   id: number
+  manual_only?: boolean
   job_title: string
   company: string
   salary: string | null
@@ -68,62 +93,12 @@ export interface JobPreset {
   city_name: string
 }
 
-export interface DailyChartItem {
-  date: string
-  count: number
-}
-
-export interface CompanyChartItem {
-  company: string
-  count: number
-}
-
 export interface PaginatedResponse<T> {
   records: T[]
   total: number
   page: number
   page_size: number
   total_pages: number
-}
-
-export interface BrowserAction {
-  action: string
-  by?: string
-  selector?: string
-  url?: string
-  text?: string
-  timeout?: number
-  state?: string
-  distance?: number
-  clear?: boolean
-  submit?: boolean
-  filename?: string
-  output_dir?: string
-  multiple?: boolean
-}
-
-export interface BrowserActionResult {
-  ok: boolean
-  action?: string
-  error?: string
-  elapsed_ms?: number
-  [key: string]: unknown
-}
-
-export interface BrowserActionsResponse {
-  success: boolean
-  started_at: string
-  finished_at: string
-  summary: {
-    total_actions: number
-    ok: number
-    failed: number
-  }
-  page: {
-    url: string
-    title: string
-  }
-  results: BrowserActionResult[]
 }
 
 export type ReviewRecord = ApplyRecord
