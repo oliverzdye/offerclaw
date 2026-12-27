@@ -145,7 +145,7 @@ export default function Layout({ email, account }: { email: string; account?: nu
         <nav aria-label="主导航">
           {sections.map(({ path, label, icon: Icon }) => <NavLink key={path} to={path}>
             <Icon size={19}/>{label}
-            {path === '/review' && count > 0 && <small>{count > 99 ? '99+' : count}</small>}
+            {path === '/review' && count > 0 && <small>{count}</small>}
             {path === '/dashboard' && stats.task_running && <i aria-label="任务运行中"/>}
           </NavLink>)}
         </nav>

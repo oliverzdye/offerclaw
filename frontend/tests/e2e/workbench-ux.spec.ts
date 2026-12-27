@@ -36,6 +36,17 @@ async function fixture(page: Page, stats: object = current, overview: object = b
   return writes
 }
 
+test('desktop and mobile navigation show the full pending review count', async ({page}) => {
+  await fixture(page, {...current, pending_review_count:1234})
+  await page.goto('/dashboard')
+  const review = page.getByRole('navigation').getByRole('link', {name:/待确认/})
+  for (const width of [1366,390,320]) {
+    await page.setViewportSize({width,height:844})
+    await expect(review.locator('small')).toHaveText('1234')
+    await expect(review.locator('small')).toBeVisible()
+  }
+})
+
 test('keyword jump, conditions and channel survive a round trip without starting a task', async ({page}) => {
   const writes = await fixture(page)
   for (const width of [1366,390,320]) {
