@@ -36,6 +36,8 @@
 .cfg-add {display:grid;gap:18px}
 .cfg-pin {position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-tertiary);pointer-events:none}
 .cfg-job {border-top:1px solid var(--border-default);padding-top:14px}
+.cfg-job[data-requested] {scroll-margin-block:90px}
+.cfg-job[data-requested] .cfg-job-tools > .cfg-hint {color:var(--accent-primary);font-weight:600}
 .cfg-job-tools {gap:6px;margin-bottom:7px}
 .cfg-job-status {display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
 .cfg-job-status.cfg-sticky:not(:empty) {

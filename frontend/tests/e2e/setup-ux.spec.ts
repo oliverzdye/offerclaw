@@ -129,3 +129,59 @@ test('a slow save preserves later edits and only updates one end of a range', as
   const { filter } = await (await page.request.get('/api/config')).json()
   expect(filter.salary_range).toEqual({ min: 15, max: 25 })
 })
+
+test('concurrent plan changes survive leaving the editor, and merging keeps both versions', async ({ page }) => {
+  await setup(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/config?preset=other')
+  const city = page.getByLabel('方案 2 的城市')
+  await expect(city).toHaveValue('杭州')
+  const latest = [presets[0], { ...presets[1], city_name: '上海' },
+    { ...presets[0], id: 'new', city_name: '广州' }]
+  const remote = await page.request.put('/api/config/jobs', {
+    data: { job_presets: latest, default_job_preset_id: 'new' },
+  })
+  expect(remote.ok()).toBeTruthy()
+  const rejected = page.waitForResponse(res => res.url().endsWith('/api/config/jobs') && res.status() === 409)
+  await city.fill('深圳')
+  expect((await rejected).request().postDataJSON().previous).toEqual({
+    job_presets: presets, default_job_preset_id: 'default',
+  })
+  const merge = page.getByRole('button', { name: '合并方案', exact: true })
+  await expect(merge).toBeInViewport()
+  await page.getByRole('navigation').getByRole('link', { name: '历史记录' }).click()
+  await expect(page.getByRole('heading', { name: '历史记录' })).toBeVisible()
+  await page.getByRole('navigation').getByRole('link', { name: '系统配置' }).click()
+  await expect(city).toHaveValue('深圳')
+  await merge.click()
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  const before = (await (await page.request.get('/api/config')).json()).search
+  expect(before.job_presets).toHaveLength(3)
+  expect(before.job_presets).toMatchObject(latest)
+  await merge.click()
+  await page.getByRole('button', { name: '确认合并' }).click()
+  await page.getByRole('link', { name: /方案已保存，返回工作台/ }).click()
+  await expect(page.getByRole('combobox', { name: '本轮搜索方案' })).toHaveText('交互设计（副本） · 深圳')
+  const { search } = await (await page.request.get('/api/config')).json()
+  expect(search.default_job_preset_id).toBe('new')
+  expect(search.job_presets).toMatchObject([...latest, { name: '交互设计（副本）', city_name: '深圳' }])
+  expect(search.job_presets[3].id).not.toBe('other')
+})
+
+test('the referenced plan is visible on mobile and can be revisited without saving', async ({ page }) => {
+  await setup(page)
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto('/config?preset=other')
+  await expect(page.getByText('本轮方案', { exact: true })).toBeInViewport()
+  await expect(page.getByLabel('方案 2 的城市')).toBeInViewport()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  await page.getByRole('link', { name: '返回工作台', exact: true }).click()
+  await expect(page.getByRole('combobox', { name: '本轮搜索方案' })).toHaveText('交互设计 · 杭州')
+  await page.goto('/config?tab=filter&preset=other')
+  await page.getByLabel('工作经验（年）下限').fill('4')
+  await page.getByLabel('工作经验（年）上限').fill('0')
+  await page.getByRole('button', { name: '保存配置' }).click()
+  await expect(page.getByText('配置已更新')).toBeVisible()
+  const { filter } = await (await page.request.get('/api/config')).json()
+  expect(filter.experience).toEqual({ min: 4, max: 0 })
+})

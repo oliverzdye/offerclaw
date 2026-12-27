@@ -4,10 +4,14 @@ const me = base.pathname + 'auth/me'
 export const sessionEnded = 'mistfold:session-ended'
 
 // This marker identifies the account view mounted in this document. Only the
-// gateway cookie authenticates a request. Never persist or rotate the marker
+// session cookie authenticates a request. Never persist or rotate the marker
 // while drafts from the previous session can still exist.
 let view: string | undefined
 let ended = false
+
+export function workspaceProtocols() {
+  return view ? ['mistfold.' + view] : []
+}
 
 export function resetWorkspace(explicitChange = false) {
   if (ended) return
@@ -32,9 +36,13 @@ export function resetWorkspace(explicitChange = false) {
 }
 
 export async function apiFetch(input: string, init: RequestInit = {}) {
-  if (!cloud) return fetch(input, init)
   const url = new URL(input, location.href)
   if (url.origin !== location.origin || !url.pathname.startsWith(base.pathname)) return fetch(input, init)
+  // Invalid credentials belong on the form. A protected request returning
+  // 401 instead means the mounted workspace must be discarded.
+  if (!cloud && (url.pathname === base.pathname + 'auth/login' || url.pathname === base.pathname + 'auth/register')) {
+    return fetch(input, init)
+  }
   if (ended || (view === undefined && url.pathname !== me)) throw new Error()
 
   const headers = new Headers(init.headers)

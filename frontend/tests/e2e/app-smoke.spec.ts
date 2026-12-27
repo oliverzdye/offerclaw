@@ -21,6 +21,23 @@ test.describe('MistFold E2E Smoke', () => {
     expect((await page.request.get('/api/config')).status()).toBe(401)
   })
 
+  test('an old local tab cannot save its draft under a different account', async ({ page }) => {
+    await page.goto('/config?tab=apply')
+    const greeting = page.getByRole('textbox', { name:'固定招呼语', exact:true })
+    await greeting.fill('只属于第一个账号的未保存草稿')
+    // Simulate a changed cookie before a cross-tab notification arrives.
+    const email = `other-${Date.now()}@example.org`
+    const account = await page.request.post('/api/auth/register', {data:{email,password:'test-password'}})
+    expect(account.ok()).toBeTruthy()
+    const rejected = page.waitForResponse(r => r.url().endsWith('/api/config') && r.request().method() === 'PATCH')
+    await page.getByRole('button', {name:'保存配置'}).click()
+    expect((await rejected).status()).toBe(401)
+    await expect(page.locator('.account-id span')).toHaveText(email)
+    const config = await (await page.request.get('/api/config')).json()
+    expect(config.apply.greeting).not.toContain('未保存草稿')
+    await expect(greeting).toHaveValue(config.apply.greeting)
+  })
+
   test('BS shows the pinned automatic greeting on desktop and mobile without enabling LP generation', async ({ page }) => {
     const config = await (await page.request.get('/api/config')).json()
     const pinned = '您好，我想和您聊聊产品经理岗位。' + '这里是已经确认过的常用语。'.repeat(9)

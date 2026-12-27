@@ -1,14 +1,14 @@
 import { apiFetch } from '../apiFetch'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigationType, useSearchParams } from 'react-router-dom'
-import { RefreshCw, Search, X } from 'lucide-react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { RefreshCw, X } from 'lucide-react'
 import { useStats } from '../contexts/StatsContext'
 import { platformKey, platforms } from '../platforms'
 import type { ReviewRecord } from '../types'
 import Choice from './Choice'
 import RecordTable from './RecordTable'
 import { readOnly, recordPlatform, useRecordActions } from './RecordActions'
-import { pageSize, Pagination, PlatformFilter, RecordState, singleChannel, useRecordRoute } from './RecordViews'
+import { pageSize, PlatformFilter, RecordSearch, RecordState, singleChannel, useRecordFilters } from './RecordViews'
 
 export default function ReviewQueuePanel() {
   const [params, setParams] = useSearchParams()
@@ -30,13 +30,7 @@ export default function ReviewQueuePanel() {
 
 function PendingList({ currentOnly }: { currentOnly: boolean }) {
   const panel = useRef<HTMLDivElement>(null)
-  const { params, page, setPage, search: savedSearch, filter, recordId, close } = useRecordRoute()
-  const navigation = useNavigationType()
-  const [search, setSearch] = useState(savedSearch)
-  // The router defers navigation. Keep typing synchronous, including IME composition.
-  useEffect(() => {
-    if (navigation === 'POP') setSearch(savedSearch)
-  }, [navigation, savedSearch])
+  const { params, page, setPage, search, filter, filtering, recordId, close } = useRecordFilters()
   const platform = singleChannel ? '' : platformKey(params.get('platform'))
   const order = params.get('order') === 'recent' ? 'recent' : 'score'
   const [records, setRecords] = useState<ReviewRecord[]>([])
@@ -54,8 +48,8 @@ function PendingList({ currentOnly }: { currentOnly: boolean }) {
     setRecords(prev => prev.filter(row => !processed.has(row.id)))
   })
 
-  // Retain selection across pagination, never across a filter change, even with Back.
-  useEffect(() => { setSelected([]) }, [search, platform, order])
+  // Reordering a list does not change its membership.
+  useEffect(() => { setSelected([]) }, [search, platform])
 
   function refresh() {
     setSelected([])
@@ -104,7 +98,7 @@ function PendingList({ currentOnly }: { currentOnly: boolean }) {
     const query = search.trim().toLowerCase()
     const matches = records.filter(row =>
       (singleChannel ? recordPlatform(row.job_url) !== 'boss' : !platform || recordPlatform(row.job_url) === platform) &&
-      (!query || [row.job_title, row.company, row.location].join(' ').toLowerCase().includes(query)))
+      (!query || [row.job_title, row.company, row.location].some(field => field?.toLowerCase().includes(query))))
     if (order === 'recent') matches.sort((a, b) => (b.applied_at || '').localeCompare(a.applied_at || '') || b.id - a.id)
     return matches
   }, [records, search, platform, order])
@@ -112,8 +106,11 @@ function PendingList({ currentOnly }: { currentOnly: boolean }) {
   const index = recordId ? results.findIndex(row => row.id === recordId) : -1
   const current = index >= 0 ? Math.floor(index / pageSize) + 1 : Math.min(page, pageCount)
   useEffect(() => {
-    if (!loading && !failed && page !== current) setPage(current, true)
-  }, [loading, failed, page, current, setPage])
+    // A pending search already resets the page. Clamping the old route would overwrite its text.
+    // For a direct link, close the dialog and set its return page in a
+    // single navigation so a late page correction cannot reopen the dialog.
+    if (!recordId && !filtering && !loading && !failed && page !== current) setPage(current, true)
+  }, [recordId, filtering, loading, failed, page, current, setPage])
   const rows = results.slice((current - 1) * pageSize, current * pageSize)
   const batchRows = results.filter(row => !row.manual_only)
 
@@ -124,13 +121,7 @@ function PendingList({ currentOnly }: { currentOnly: boolean }) {
 
   function reset() {
     actions.clearWarning()
-    setSearch('')
     filter({ platform: '' }, '')
-  }
-
-  function updateSearch(value: string) {
-    setSearch(value)
-    filter({}, value)
   }
 
   return (
@@ -144,13 +135,7 @@ function PendingList({ currentOnly }: { currentOnly: boolean }) {
       </div>}
       {(records.length > 0 || filtered) && (
         <div className={'record-filters' + (singleChannel ? ' is-single' : '')}>
-          <div className="record-search">
-            <Search size={17} />
-            <input className="input" aria-label="搜索职位、公司或地点" placeholder="职位、公司或地点"
-              disabled={actions.locked} value={search} onChange={e => updateSearch(e.target.value)} />
-            {search && <button className="icon-button" disabled={actions.locked} aria-label="清空搜索"
-              onClick={() => updateSearch('')}><X size={16} /></button>}
-          </div>
+          <RecordSearch value={search} onChange={value => filter({}, value)} disabled={actions.locked} />
           <PlatformFilter value={platform} disabled={actions.locked} onChange={value => {
             const key = platformKey(value)
             if (key !== platform) filter({ platform: key ? platforms[key] : '' })
@@ -171,8 +156,8 @@ function PendingList({ currentOnly }: { currentOnly: boolean }) {
           .sort((a,b) => (b.score || 0) - (a.score || 0)))} rows={rows} count={results.length} scope="pending" selected={selected} onSelect={select}
           actions={actions} allRows={results} disabled={false}
           onSelectAll={pageCount > 1 && batchRows.length ? () => select(batchRows.map(row => row.id)) : undefined}
-          pages={<Pagination page={current} pages={pageCount} disabled={actions.locked}
-            onPage={next => { setPage(next); panel.current?.scrollIntoView({ block: 'start' }) }} />} />
+          pagination={{ page: current, pages: pageCount, disabled: actions.locked,
+            onPage: next => { setPage(next); panel.current?.scrollIntoView({ block: 'start' }) } }} />
       )}
     </div>
   )

@@ -64,6 +64,53 @@ class Accounts(unittest.TestCase):
             self.assertEqual(self.client.put("/api/records/1/description", json={"description": "draft"}).status_code, 403)
             launch.assert_not_called()
 
+    def test_stale_local_tab_cannot_read_mutate_or_log_out_another_account(self):
+        self.register("first@example.org")
+        first = self.client.get("/api/auth/me").headers["x-mistfold-session"]
+        self.assertRegex(first, "^[0-9a-f]{32}$")
+        self.assertNotEqual(first, self.client.cookies[auth.COOKIE])
+        self.register("second@example.org")
+        second = self.client.get("/api/auth/me").headers["x-mistfold-session"]
+        self.assertNotEqual(first, second)
+        headers = {"X-Mistfold-View": first}
+        for url in ("auth/me", "stats", "config", "records", "review/pending"):
+            self.assertEqual(self.client.get("/api/" + url, headers=headers).status_code, 401)
+        update = {"config": {"apply": {"greeting": "old draft"}}}
+        self.assertEqual(self.client.patch("/api/config", headers=headers, json=update).status_code, 401)
+        self.assertEqual(self.client.post("/api/auth/logout", headers=headers).status_code, 401)
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/ws/logs", headers={"origin":"http://testserver"},
+                                               subprotocols=["mistfold." + first]):
+                pass
+        current = {"X-Mistfold-View": second}
+        self.assertNotIn("old draft", self.client.get("/api/config", headers=current).text)
+        self.assertEqual(self.client.get("/api/auth/me", headers=current).json()["email"], "second@example.org")
+        with self.client.websocket_connect("/ws/logs", headers={"origin":"http://testserver"},
+                                           subprotocols=["mistfold." + second]) as socket:
+            self.assertEqual(socket.accepted_subprotocol, "mistfold." + second)
+            socket.send_text("ping")
+            self.assertEqual(socket.receive_text(), "pong")
+
+    def test_missing_resume_does_not_block_replacement_or_leak_failed_uploads(self):
+        space = self.register("resume@example.org")
+        url = "/api/resume/upload"
+        filename = "测试简历" * 20 + ".pdf"
+        files = {"file": (filename, b"offline")}
+        first = self.client.post(url, files=files).json()["resume_file"]
+        self.assertLessEqual(len(first.encode()), 255)
+        (space.resumes / first).unlink()
+        self.assertEqual(self.client.get("/api/config").json()["apply"]["resume_file"], "")
+        with patch.object(api, "save_config", side_effect=api.HTTPException(400, "保存失败")):
+            self.assertEqual(self.client.post(url, files=files).status_code, 400)
+        self.assertEqual(list(space.resumes.iterdir()), [])
+        second = self.client.post(url, files=files).json()["resume_file"]
+        self.assertTrue((space.resumes / second).is_file())
+        config = self.client.get("/api/config").json()
+        self.assertEqual(config["apply"]["resume_file"], second)
+        config["apply"]["resume_file"] = first
+        self.assertEqual(self.client.put("/api/config", json={"config":config}).status_code, 400)
+        self.assertEqual(self.client.get("/api/config").json()["apply"]["resume_file"], second)
+
     def test_private_slot_rejects_misrouted_requests_and_stale_writes(self):
         with patch.object(api, "BASE_DIR", auth.ROOT), patch.object(api, "external_slot", True), \
                 patch.object(api, "private_slot", "2"):

@@ -9,7 +9,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, List, Literal
+from typing import Annotated, Optional, List, Literal
 from contextlib import asynccontextmanager, closing
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -89,6 +89,7 @@ logger.add(
 INITIAL_STATE = {
     "task_running": False,
     "task_paused": False,
+    "task_stopping": False,
     "task_phase": "idle",
     "task_message": "准备就绪",
     "resume_phase": "idle",
@@ -140,7 +141,7 @@ class ConnectionManager:
         self.active_connections: List[WebSocket] = []
 
     async def connect(self, websocket: WebSocket):
-        await websocket.accept()
+        await websocket.accept(subprotocol=websocket.scope.get("mistfold.protocol"))
         self.active_connections.append(websocket)
 
     def disconnect(self, websocket: WebSocket):
@@ -171,6 +172,7 @@ class Workspace:
         self.jobs = self.root / "jobs.db"
         self.resumes = self.root / "resumes"
         self.state = deepcopy(INITIAL_STATE)
+        self.state["task_key"] = uuid4().hex
         self.manager = ConnectionManager()
         self.ready = False
         self.scoring_lock = asyncio.Lock()
@@ -342,14 +344,14 @@ def load_config():
         config["apply"]["greeting"] = "您好，我对这个职位很感兴趣。"
         config["filter"]["keywords"].update(required=[], preferred=[])
         config["filter"]["salary_range"] = {"min": 0, "max": 0}
-    constrain_config(config)
+    constrain_config(config, reading=True)
     config["_storage_dir"] = str(workspace().root)
     config["browser"]["user_data_dir"] = str(workspace().root / "chrome_profile")
     config["apply"]["ai"]["profile_path"] = str(workspace().root / "applicant_profile.json")
     return config
 
 
-def constrain_config(config):
+def constrain_config(config, *, reading=False):
     # Paths, browser executable, proxy and model endpoint are server-controlled.
     defaults = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
     apply = config.setdefault("apply", {})
@@ -367,8 +369,13 @@ def constrain_config(config):
     resume = apply.get("resume_file")
     if resume:
         target = workspace().resumes / Path(resume).name
-        if (str(target.relative_to(BASE_DIR)) != resume or not target.is_file()
-                or target.resolve().parent != workspace().resumes.resolve()):
+        if str(target.relative_to(BASE_DIR)) != resume or target.resolve().parent != workspace().resumes.resolve():
+            raise HTTPException(400, "请重新上传当前账号的简历")
+        # A missing attachment must not lock its owner out of the upload form.
+        # Never accept a missing file when saving a new reference.
+        if reading and not target.exists():
+            apply["resume_file"] = ""
+        elif not target.is_file():
             raise HTTPException(400, "请重新上传当前账号的简历")
     return config
 
@@ -378,8 +385,11 @@ def save_config(config: dict):
     constrain_config(config)
     path = workspace().config
     temp = path.with_suffix(".tmp")
-    temp.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    temp.replace(path)
+    try:
+        temp.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def normalize_search_keywords_value(raw_keywords) -> str:
@@ -543,6 +553,8 @@ def get_resumable_approved_count() -> int:
 
 def build_runtime_stats():
     stats = get_stats_from_db()
+    if not external_slot:
+        stats["task_key"] = workspace().state["task_key"]
     progress = workspace().state.get("boss_progress")
     if progress and (workspace().state["task_running"] or workspace().state["interrupted_task_resumable"]):
         with closing(get_db()) as db:
@@ -664,9 +676,20 @@ class AccountBoundary:
             return await self.app(scope, receive, send)
         if not external_slot and not auth.same_origin(conn):
             return await reject()
+        token = conn.cookies.get(auth.COOKIE)
+        if not external_slot:
+            # Cookies are shared across tabs. An old tab must not read, act on
+            # or sign out the new session before it receives the change event.
+            view = conn.headers.get("x-mistfold-view")
+            if ws:
+                protocol = next((p for p in scope.get("subprotocols", []) if p.startswith("mistfold.")), None)
+                if protocol:
+                    view = protocol.removeprefix("mistfold.")
+                    scope["mistfold.protocol"] = protocol
+            if view is not None and (not token or view != auth.view_marker(token)):
+                return await reject()
         if path in {"/api/auth/login", "/api/auth/register", "/api/auth/logout", "/api/auth/me"} and not ws:
             return await self.app(scope, receive, private_send)
-        token = conn.cookies.get(auth.COOKIE)
         user = ("slot", "") if external_slot else auth.identify(token)
         if not user:
             return await reject()
@@ -1121,12 +1144,35 @@ def boss_template(message):
     return boss.greeting_for(message, space.root if space else None)
 
 
+def record_match_fields(raw):
+    """Keep legacy rows without a snapshot distinct from unreadable saved data."""
+    if raw is None:
+        return {}
+    try:
+        fields = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(fields, dict):
+        return None
+    keys = ("description", "tags", "industry", "experience", "education")
+    if any(not isinstance(fields.get(key, ""), str) for key in keys):
+        return None
+    keywords = fields.get("keywords", "")
+    if not isinstance(keywords, str) and not (
+        isinstance(keywords, list) and all(isinstance(word, str) for word in keywords)
+    ):
+        return None
+    return {key: fields[key] for key in (*keys, "keywords") if key in fields}
+
+
 def cached_boss_jobs(session_id):
     """Only unsent, still-pending matches from the original search."""
     for row in get_records_by_session_and_status(session_id, "pending"):
         if record_platform(row) != "boss":
             continue
-        fields = json.loads(row["match_input"] or "{}")
+        fields = record_match_fields(row["match_input"])
+        if fields is None:
+            continue
         yield {
             "job_id": extract_job_id_from_url(row["job_url"]), "url": row["job_url"],
             "title": row["job_title"], "company": row["company"], "location": row["location"],
@@ -1216,19 +1262,32 @@ async def get_config():
     return config
 
 
-class PresetUpdate(BaseModel):
+class PresetList(BaseModel):
     job_presets: List[dict]
     default_job_preset_id: str
 
 
+class PresetUpdate(PresetList):
+    previous: Optional[PresetList] = None
+
+
 @app.put("/api/config/jobs")
 async def update_presets(data: PresetUpdate):
-    config = load_config()
+    config = ensure_apply_defaults(load_config())
     search = config["search"]
-    search.update(data.model_dump(), keywords="")
+    current = (search["job_presets"], search["default_job_preset_id"])
+    search.update(data.model_dump(exclude={"previous"}), keywords="")
     ensure_apply_defaults(config)
     if len(search["job_presets"]) != len(data.job_presets):
         raise HTTPException(400, "请填写每个岗位的搜索关键词")
+    if data.previous is not None:
+        # A retried save may already have succeeded. Compare only editable fields,
+        # excluding derived links and unrelated preferences.
+        if (search["job_presets"], search["default_job_preset_id"]) == current:
+            return {"success": True}
+        previous = (normalize_job_presets(data.previous.job_presets), data.previous.default_job_preset_id)
+        if previous != current:
+            raise HTTPException(409, "搜索方案已在其他页面更新，请核对后再保存")
     save_config(config)
     return {"success": True}
 
@@ -1353,18 +1412,23 @@ async def upload_resume(file: UploadFile = File(...)):
     if len(data) > max_size:
         raise HTTPException(status_code=400, detail="文件过大，请控制在 10MB 内")
 
+    config = ensure_apply_defaults(load_config())
     workspace().resumes.mkdir(parents=True, exist_ok=True)
     safe_stem = (
         re.sub(r"[^\w.-]+", "_", Path(filename).stem).strip("._") or "resume"
     )
-    saved_name = f"{uuid4().hex}_{safe_stem[:80]}{suffix}"
+    safe_stem = safe_stem[:80].encode("utf-8")[:210].decode("utf-8", errors="ignore")
+    saved_name = f"{uuid4().hex}_{safe_stem}{suffix}"
     saved_path = workspace().resumes / saved_name
-    with open(saved_path, "wb") as f:
-        f.write(data)
-
-    config = ensure_apply_defaults(load_config())
-    config["apply"]["resume_file"] = str(saved_path.relative_to(BASE_DIR))
-    save_config(config)
+    upload = saved_path.open("xb")
+    try:
+        with upload as f:
+            f.write(data)
+        config["apply"]["resume_file"] = str(saved_path.relative_to(BASE_DIR))
+        save_config(config)
+    except Exception:
+        saved_path.unlink(missing_ok=True)
+        raise
     await refresh_scores()
 
     return {
@@ -1511,7 +1575,11 @@ def rescore_pending(config, record_id=None, description=None, *, include_legacy=
             rows = db.execute(sql if include_legacy else sql + " AND match_input IS NOT NULL").fetchall()
         updates = []
         for row in rows:
-            fields = json.loads(row["match_input"] or "{}")
+            fields = record_match_fields(row["match_input"])
+            if fields is None:
+                if record_id is not None:
+                    raise HTTPException(409, "无法读取该职位的资料，请重新搜索后再试")
+                continue
             fields.setdefault("keywords", config["search"].get("keywords", ""))
             if description is not None:
                 fields["description"] = description
@@ -1541,7 +1609,10 @@ async def job_description(record_id: int):
                          (record_id,)).fetchone()
         if not row:
             raise HTTPException(404, "岗位已不在待确认列表，请刷新")
-        return {"description": json.loads(row["match_input"] or "{}").get("description", "")}
+        fields = record_match_fields(row["match_input"])
+        if fields is None:
+            raise HTTPException(409, "无法读取该职位的资料，请重新搜索后再试")
+        return {"description": fields.get("description", "")}
 
 
 @app.put("/api/records/{record_id}/description")
@@ -1552,6 +1623,24 @@ async def update_description(record_id: int, data: JobDescription):
     return await get_record_detail(record_id)
 
 
+def history_scope(date, platform, q):
+    """Use exactly the same filters for the list and cross-page selection."""
+    where, params = "", []
+    if date:
+        where += " AND date(applied_at) = ?"
+        params.append(date)
+    if platform:
+        where += " AND record_platform(job_url) = ?"
+        params.append(platform.strip().lower())
+    term = (q or "").strip().lower()
+    if term:
+        # Literal substring search, including %, _ and quotation marks.
+        where += """ AND (instr(lower(job_title), ?) > 0 OR instr(lower(company), ?) > 0
+                          OR instr(lower(location), ?) > 0)"""
+        params.extend([term] * 3)
+    return where, params
+
+
 @app.get("/api/records")
 async def get_records(
     page: int = 1,
@@ -1559,48 +1648,34 @@ async def get_records(
     status: Optional[str] = None,
     date: Optional[str] = None,
     platform: Optional[str] = None,
+    q: Optional[str] = None,
 ):
     page, page_size = normalize_pagination(page, page_size)
-    conn = get_db()
-    cursor = conn.cursor()
-
     offset = (page - 1) * page_size
-    query = "SELECT * FROM apply_records WHERE 1=1"
-    params = []
+    where, params = history_scope(date, platform, q)
 
     if status:
         status_norm = (status or "").strip().lower()
         if status_norm in ("retriable", "outcomes"):
             statuses = OUTCOME_STATUSES if status_norm == "outcomes" else RETRYABLE_RECORD_STATUSES
             placeholders = ",".join("?" for _ in statuses)
-            query += f" AND status IN ({placeholders})"
+            where += f" AND status IN ({placeholders})"
             params.extend(statuses)
         else:
-            query += " AND status = ?"
+            where += " AND status = ?"
             params.append(status)
 
-    if date:
-        query += " AND date(applied_at) = ?"
-        params.append(date)
-
-    if platform:
-        query += " AND record_platform(job_url) = ?"
-        params.append(platform.strip().lower())
-
-    count_query = query.replace("SELECT *", "SELECT COUNT(*)")
-    cursor.execute(count_query, params)
-    total = cursor.fetchone()[0]
-
-    query += " ORDER BY applied_at DESC, id DESC LIMIT ? OFFSET ?"
-    params.extend([page_size, offset])
-
-    cursor.execute(query, params)
-    records = [public_record(row) for row in cursor.fetchall()]
-
-    conn.close()
+    with closing(get_db()) as db:
+        db.execute("BEGIN")
+        source = " FROM apply_records WHERE 1=1" + where
+        total = db.execute("SELECT COUNT(*)" + source, params).fetchone()[0]
+        rows = db.execute("SELECT *" + source + " ORDER BY applied_at DESC, id DESC LIMIT ? OFFSET ?",
+                          [*params, page_size, offset])
+        records = [public_record(row) for row in rows]
 
     return {
         "records": records,
+        **({"search_applied": True} if q and q.strip() else {}),
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -1627,23 +1702,15 @@ async def get_retryable_record_ids(
     date: Optional[str] = None,
     include_status: Optional[str] = None,
     platform: Optional[str] = None,
+    q: Optional[str] = None,
 ):
-    conn = get_db()
-    cursor = conn.cursor()
-    params: List[object] = []
-    query = "SELECT id FROM apply_records WHERE COALESCE(source, '') != ?"
-    params.append(LEGACY_MANUAL_SOURCE)
-
-    if date:
-        query += " AND date(applied_at) = ?"
-        params.append(date)
+    where, params = history_scope(date, platform, q)
+    query = "SELECT id FROM apply_records WHERE COALESCE(source, '') != ?" + where
+    params.insert(0, LEGACY_MANUAL_SOURCE)
 
     # Match the filtered history list and the final dispatch check exactly.
     # A tracking query may mention another platform or contain a job URL.
-    if platform:
-        query += " AND record_platform(job_url) = ?"
-        params.append(platform.strip().lower())
-    else:
+    if not platform:
         query += " AND record_platform(job_url) IS NOT NULL"
 
     if include_status:
@@ -1656,7 +1723,6 @@ async def get_retryable_record_ids(
             query += " AND status = ?"
             params.append(status_norm)
         else:
-            conn.close()
             return {"record_ids": [], "total": 0}
     else:
         placeholders = ",".join("?" for _ in RETRYABLE_RECORD_STATUSES)
@@ -1664,14 +1730,26 @@ async def get_retryable_record_ids(
         params.extend(RETRYABLE_RECORD_STATUSES)
 
     query += " ORDER BY applied_at DESC, id DESC"
-    cursor.execute(query, params)
-    ids = [int(row[0]) for row in cursor.fetchall()]
-    conn.close()
-    return {"record_ids": ids, "total": len(ids)}
+    with closing(get_db()) as db:
+        ids = [int(row[0]) for row in db.execute(query, params)]
+    return {"record_ids": ids, "total": len(ids),
+            **({"search_applied": True} if q and q.strip() else {})}
+
+
+TaskKey = Annotated[Optional[str], Header(alias="X-Mistfold-Task")]
+
+
+def _task_control_state(task_key):
+    state = workspace().state
+    if state["task_stopping"] or (task_key is not None and task_key != state["task_key"]):
+        raise HTTPException(409, "任务已变化，请核对当前进度后再操作")
+    return state
 
 
 def require_idle(*, allow_login_window=False):
     state = workspace().state
+    if state["task_stopping"]:
+        raise HTTPException(409, "正在停止上一次任务，请稍后再试")
     task = state["current_task"]
     cleanup = state.get("driver_cleanup")
     if cleanup and not cleanup.done():
@@ -1798,7 +1876,8 @@ def queue_task(config, batch=None, *, restart=False, progress=None):
                 progress.save(db)
             else:
                 task_progress.clear(db)
-    state.update(boss_progress=progress, task_running=True, task_paused=False, waiting_for_login=False,
+    state.update(task_key=uuid4().hex, boss_progress=progress,
+                 task_running=True, task_paused=False, waiting_for_login=False,
                  login_confirmed=False, resume_phase="starting", phase_after_login=None,
                  interrupted_task_resumable=False, manual_search_url=None, current_platform=config.platform,
                  task_phase="starting", task_message="正在恢复上次任务" if restart else "任务准备启动",
@@ -1812,11 +1891,12 @@ def record_platform(row):
     return delivery_guard.platform_for_url(row["job_url"])
 
 
-async def process_selection(payload, action):
+async def process_selection(payload, action, task_key=None):
     ids = list(dict.fromkeys(payload.record_ids))
     if not ids:
         raise HTTPException(400, "请先选择岗位")
     if action != "rejected":
+        _task_control_state(task_key)
         # Do not hold a write transaction across WebDriver I/O. Validate all
         # selected rows again under BEGIN IMMEDIATE before assigning a batch.
         if workspace().state.get("boss_check") is not None and not load_config()["apply"].get("dry_run"):
@@ -1824,6 +1904,7 @@ async def process_selection(payload, action):
                 first = db.execute("SELECT job_url FROM apply_records WHERE id=?", (ids[0],)).fetchone()
             if first:
                 await _check_parked_boss_tab(record_platform(first))
+                _task_control_state(task_key)
         require_idle()
     marks = ",".join("?" for _ in ids)
     with closing(get_db()) as db, db:
@@ -1906,8 +1987,8 @@ async def confirm_delivery(record_id: int):
 
 
 @app.post("/api/records/retry")
-async def retry_records(payload: RetryRecordsPayload):
-    result = await process_selection(payload, "retry")
+async def retry_records(payload: RetryRecordsPayload, task_key: TaskKey = None):
+    result = await process_selection(payload, "retry", task_key)
     await publish_stats_update()
     return result
 
@@ -1926,10 +2007,10 @@ async def get_pending_review_jobs(limit: Optional[int] = None, scope: str = "all
 
 
 @app.post("/api/review/decision")
-async def decide_review_jobs(payload: ReviewDecisionPayload):
+async def decide_review_jobs(payload: ReviewDecisionPayload, task_key: TaskKey = None):
     if payload.decision not in ("approved", "rejected"):
         raise HTTPException(400, "请选择通过或忽略")
-    result = await process_selection(payload, payload.decision)
+    result = await process_selection(payload, payload.decision, task_key)
     if payload.decision == "rejected" and workspace().state["task_phase"] == "review_pending":
         remaining = get_pending_review_count()
         if remaining:
@@ -2037,9 +2118,13 @@ def needs_review(cfg, platform):
                 (platform == "boss" and cfg["search"].get("boss_review_first", True)))
 
 
+# Older clients have no task key. New controls refer to the exact attempt
+# displayed when the user opened the dialog, even for LP without a checkpoint.
 @app.post("/api/task/start")
-async def start_task(config: TaskConfig):
+async def start_task(config: TaskConfig, task_key: TaskKey = None):
+    _task_control_state(task_key)
     await _check_parked_boss_tab(config.platform)
+    _task_control_state(task_key)
     require_idle()
     if config.run_approved_only:
         raise HTTPException(400, "请在投递记录中勾选待投递岗位")
@@ -2050,10 +2135,11 @@ async def start_task(config: TaskConfig):
 
 
 @app.post("/api/task/restart-last")
-async def restart_last_task(payload: Optional[ResumeRequest] = None):
-    state = workspace().state
+async def restart_last_task(payload: Optional[ResumeRequest] = None, task_key: TaskKey = None):
+    state = _task_control_state(task_key)
     if state["interrupted_task_resumable"]:
         await _check_parked_boss_tab(state["current_platform"])
+        _task_control_state(task_key)
     require_idle()
     if not state["interrupted_task_resumable"] or not state["last_task_config"]:
         raise HTTPException(409, "没有可恢复的中断任务")
@@ -2087,109 +2173,90 @@ async def restart_last_task(payload: Optional[ResumeRequest] = None):
 
 
 @app.post("/api/task/pause")
-async def pause_task():
-    if not workspace().state["task_running"]:
+async def pause_task(task_key: TaskKey = None):
+    state = _task_control_state(task_key)
+    if not state["task_running"]:
         return {"success": False, "message": "没有运行中的任务"}
 
-    if workspace().state["waiting_for_login"]:
+    if state["waiting_for_login"]:
         return {"success": False, "message": "请先完成登录，或停止当前任务"}
-    workspace().state["task_paused"] = True
-    current_phase = str(workspace().state.get("task_phase") or "").strip() or "running"
+    state["task_paused"] = True
+    current_phase = str(state.get("task_phase") or "").strip() or "running"
     if current_phase not in {"paused", "waiting_login", "stopped", "completed", "idle"}:
-        workspace().state["resume_phase"] = current_phase
+        state["resume_phase"] = current_phase
     await set_task_phase("paused", "任务已暂停")
     await broadcast_log("系统", "任务已暂停")
     return {"success": True, "message": "任务已暂停"}
 
 
 @app.post("/api/task/resume")
-async def resume_task():
-    if not workspace().state["task_running"] or not workspace().state["task_paused"]:
+async def resume_task(task_key: TaskKey = None):
+    state = _task_control_state(task_key)
+    if not state["task_running"] or not state["task_paused"]:
         return {"success": False, "message": "没有可恢复的任务"}
 
-    workspace().state["task_paused"] = False
-    restore_phase = str(workspace().state.get("resume_phase") or "").strip() or "running"
+    state["task_paused"] = False
+    restore_phase = str(state.get("resume_phase") or "").strip() or "running"
     await set_task_phase(restore_phase, "任务已恢复")
     await broadcast_log("系统", "任务已恢复")
     return {"success": True, "message": "任务已恢复"}
 
 
 @app.post("/api/task/stop")
-async def stop_task(payload: Optional[StopInterruptedRequest] = None):
+async def stop_task(payload: Optional[StopInterruptedRequest] = None, task_key: TaskKey = None):
+    state = _task_control_state(task_key)
+    progress = state["boss_progress"]
+    active = state["task_running"] or state["task_paused"] or state["waiting_for_login"]
     if payload is not None:
-        # An old confirmation dialog must never cancel an active or replaced task.
-        state = workspace().state
-        progress = state["boss_progress"]
         if (state["task_phase"] != "interrupted" or not state["interrupted_task_resumable"]
-                or state["task_running"] or state["task_paused"] or state["waiting_for_login"]
-                or payload.resume_key != (progress.resume_key if progress else None)):
+                or active or payload.resume_key != (progress.resume_key if progress else None)):
             raise HTTPException(409, "任务已变化，请刷新后再确认")
-        if progress:
-            with closing(get_db()) as db, db:
-                task_progress.clear(db)
-        state.update(boss_progress=None, interrupted_task_resumable=False, manual_search_url=None,
-                     last_task_config=None, last_batch=None)
-        await _close_kept_liepin_window(state)
-        message = "已停止中断任务，已保留岗位和投递记录。"
-        await set_task_phase("stopped", message)
-        await broadcast_log("系统", message)
-        return {"success": True, "message": message}
+    elif task_key is not None and not active:
+        # A running task may have completed or interrupted while the dialog was open.
+        raise HTTPException(409, "任务已变化，请核对当前进度后再操作")
 
-    had_running_task = bool(
-        workspace().state.get("task_running")
-        or workspace().state.get("task_paused")
-        or workspace().state.get("waiting_for_login")
-        or workspace().state.get("current_task")
-        or workspace().state.get("current_browser")
-        or workspace().state.get("current_applier")
-    )
-    workspace().state["task_phase"] = "stopped"
-
-    workspace().state["task_running"] = False
-    workspace().state["task_paused"] = False
-    workspace().state["waiting_for_login"] = False
-    workspace().state["login_confirmed"] = False
-    workspace().state["resume_phase"] = "idle"
-    workspace().state["phase_after_login"] = None
-    workspace().state["manual_search_url"] = None
-    workspace().state["interrupted_task_resumable"] = False
-    if workspace().state.get("boss_progress"):
+    # Reserve the workspace until all cleanup and the final notification finish.
+    # Never look up a replacement task after awaiting the previous window's close.
+    task = state["current_task"]
+    worker = state["current_applier"]
+    browser = state["current_browser"] if state["current_platform"] != "boss" else None
+    had_running_task = bool(active or task or worker or state["current_browser"])
+    message = "已停止中断任务，已保留岗位和投递记录。" if payload is not None else "任务已停止"
+    if progress:
         with closing(get_db()) as db, db:
             task_progress.clear(db)
-        workspace().state["boss_progress"] = None
-
-    if workspace().state.get("current_applier"):
-        try:
-            workspace().state["current_applier"].stop()
-        except Exception:
-            pass
-        finally:
-            workspace().state["current_applier"] = None
-
-    if workspace().state.get("current_browser") and workspace().state["current_platform"] != "boss":
-        try:
-            workspace().state["current_browser"].close()
-        except Exception:
-            pass
-        finally:
-            workspace().state["current_browser"] = None
-
-    await _close_kept_liepin_window(workspace().state)
-
-    task = workspace().state.get("current_task")
-    if task:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        if workspace().state["current_task"] is task:
-            workspace().state["current_task"] = None
-
-    await workspace().manager.broadcast(json.dumps({"type": "login_resolved"}))
-    await set_task_phase("stopped", "任务已停止")
-    await broadcast_log("系统", "任务已停止")
-    return {
-        "success": True,
-        "message": "任务已停止" if had_running_task else "已执行停止清理",
-    }
+    state.update(task_stopping=True, task_key=uuid4().hex, task_phase="stopped", task_message=message,
+                 task_running=False, task_paused=False, waiting_for_login=False, login_confirmed=False,
+                 resume_phase="idle", phase_after_login=None, manual_search_url=None,
+                 interrupted_task_resumable=False, boss_progress=None, last_task_config=None,
+                 last_batch=None, current_applier=None)
+    try:
+        if worker:
+            try:
+                worker.stop()
+            except Exception:
+                logger.exception("停止投递时发生错误")
+        if browser is not None:
+            state["current_browser"] = None
+        if task:
+            if payload is None:
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if state["current_task"] is task:
+                state["current_task"] = None
+        if browser is not None:
+            try:
+                await asyncio.to_thread(browser.close)
+            except Exception:
+                logger.exception("关闭 LP 窗口失败")
+        await _close_kept_liepin_window(state)
+        if payload is None:
+            await workspace().manager.broadcast(json.dumps({"type": "login_resolved"}))
+        await set_task_phase("stopped", message)
+        await broadcast_log("系统", message)
+        return {"success": True, "message": message if payload is not None or had_running_task else "已执行停止清理"}
+    finally:
+        state["task_stopping"] = False
 
 
 @app.get("/api/task/status")
@@ -2204,8 +2271,9 @@ async def get_task_status():
 
 @app.post("/api/task/confirm-login")
 async def confirm_login(payload: Optional[LoginConfirmation] = None,
-                        x_bs_login_phase: Optional[str] = Header(None)):
-    state = workspace().state
+                        x_bs_login_phase: Optional[str] = Header(None),
+                        task_key: TaskKey = None):
+    state = _task_control_state(task_key)
     if payload is not None and payload.close_manual:
         raise HTTPException(409, "登录方式已更新，请刷新工作台")
     if x_bs_login_phase == "initial" and state["task_phase"] not in _INITIAL_BOSS_PHASES:
@@ -2694,7 +2762,9 @@ def validate_record_against_runtime_filters(
     row: dict,
     min_score: int = 0,
 ) -> tuple[bool, str]:
-    fields = json.loads(row.get("match_input") or "{}")
+    fields = record_match_fields(row.get("match_input"))
+    if fields is None:
+        return False, "无法读取该职位的资料，请重新搜索后再试"
     job = {
         "title": row.get("job_title") or "",
         "company": row.get("company") or "",

@@ -65,6 +65,7 @@ test('keyword jump, conditions and channel survive a round trip without starting
     await page.getByRole('navigation').getByRole('link',{name:'工作台'}).click()
     await expect(channel).toHaveText('BS')
     await expect(page.getByRole('combobox',{name:'本轮搜索方案'})).toHaveText('设计主管 · 杭州')
+    await expect(page.getByRole('link',{name:'编辑当前方案'})).toHaveAttribute('href','/config?preset=b')
     await expect(page.locator('.launch-warning')).toContainText('初评最高 75 分')
     await expect(page.getByRole('link',{name:'上传简历或调低分数'})).toHaveAttribute('href','/config?tab=apply&preset=b')
     await page.locator('.search-summary summary').click()

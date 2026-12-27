@@ -142,6 +142,7 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
       const res = await apiFetch(api + (check ? 'boss/check' : 'task/' + action), {
         method: 'POST', headers: {
           'Content-Type':'application/json',
+          ...(!check && stats.task_key ? {'X-Mistfold-Task':stats.task_key} : {}),
           ...(action === 'confirm-login' && initialLogin ? {'X-BS-Login-Phase':'initial'} : {}),
         },
         body: JSON.stringify(check ? {action:check} : task),
@@ -151,7 +152,9 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
       if (result?.waiting === true && (action === 'check' || action === 'manual'
         || (action === 'check-confirm' && result.status === 'blank'))) return
       if (!res.ok || result?.success !== true) {
-        const text = res.status === 409 && result?.detail === bossLoginRequired ? bossLoginRequired
+        const text = res.status === 409 && result?.detail === '任务已变化，请核对当前进度后再操作'
+          ? '任务已变化，本次操作未执行。请核对当前进度。'
+          : res.status === 409 && result?.detail === bossLoginRequired ? bossLoginRequired
           : res.status === 409 && result?.detail === '筛选或投递设置已变化，请刷新后重新确认'
             ? '筛选或投递设置已变化，请刷新工作台，核对条件后再开始。'
           : res.status === 409 && action === 'restart-last' ? '任务或方案已有变化，请刷新后核对。若已更改筛选条件，请开始新任务。'
@@ -287,7 +290,7 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
       const key = progress?.resume_key ?? null
       ask({
         title:'停止这轮中断任务？',
-        detail:'停止后将清除本轮进度，无法再恢复。已保存的岗位和投递记录会保留，包括待确认和待提交的岗位。',
+        detail:'停止后将清除本轮进度，无法再恢复。已保存的岗位和投递记录会保留，包括待确认和已确认待投递的岗位。',
         action:'停止任务', accept:()=>void execute('stop', {resume_key:key}),
       })
       return
@@ -338,6 +341,8 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
                   <i/>{needsAction ? '需要操作' : running ? '运行中' : next ? '下一步' : first ? '快速开始' : readOnly ? '搜索方案' : mode}
                 </span>
                 {!readOnly && !first && !running && !next && <Link to={settings('apply')}>更改方式</Link>}
+                {!readOnly && !running && selected && !missing &&
+                  <Link to={'/config?preset=' + encodeURIComponent(selected.id)}>编辑当前方案</Link>}
               </div>
               <h2 aria-live="polite">{title}</h2>
               <div>
@@ -366,6 +371,7 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
                   {pending > 0 && <Link className={'btn ' + (interrupted || verify || lostLoginPage || result ? 'btn-secondary' : 'btn-primary')}
                     to={currentOnly ? '/review?scope=current' : '/review'}>{currentOnly ? '查看本轮待确认' : '查看待确认'}<ArrowRight size={16}/></Link>}
                   {approved > 0 && <Link className={'btn ' + (interrupted || verify || lostLoginPage || pending || result ? 'btn-secondary' : 'btn-primary')} to="/history?status=approved">查看已确认待投递<ArrowRight size={16}/></Link>}
+                  {first && <Link to="/config?add=1" className="btn btn-secondary"><Plus size={16}/>添加方案</Link>}
                 </> : first ? <>
                   <Link to="/config?add=1" className="btn btn-primary"><Plus size={18}/>添加方案</Link>
                   {showStart && <button disabled className="btn btn-secondary"><Play size={15}/>开始新任务</button>}
@@ -388,7 +394,7 @@ export function TaskPanel({ revision, reload, empty }: {revision: number; reload
         </>}
         {next && !readOnly && <Link className={directMode ? 'launch-mode direct' : 'launch-mode'} to={settings('apply')}>{mode}</Link>}
         {!readOnly && startButton}
-        {readOnly && <Link className="btn btn-secondary" to="/config">管理方案</Link>}
+        {readOnly && <Link className="btn btn-secondary" to={missing ? '/config' : '/config?preset=' + encodeURIComponent(selected.id)}>管理方案</Link>}
       </div>}
       {!notReady && !running && selected && config && !missing && <SearchSummary config={config} plan={selected}/>}
       {sessionOpen && <div className="launch-session">

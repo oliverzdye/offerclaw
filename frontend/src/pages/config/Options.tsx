@@ -59,8 +59,8 @@ export function Filters({ value, change }: Field<Filter>) {
       </div>
       <WordList title="核心关键词" hint="如 产品设计，用户研究" value={keywords.required} change={words('required')} />
       <WordList title="优先关键词" hint="如 海外业务，跨团队协作" value={keywords.preferred} change={words('preferred')} />
-      <Range title="工作经验（年）" hint="符合年限要求的职位可获得加分。" value={value.experience}
-        change={experience => change({ ...value, experience })} />
+      <Range title="工作经验（年）" hint="符合年限要求的职位可获得加分。上限填 0 表示不限。" value={value.experience}
+        change={experience => change({ ...value, experience })} unlimited />
       <WordList title="学历偏好（仅记录）" hint="如 本科，硕士" value={value.education}
         change={education => change({ ...value, education })} />
     </section>

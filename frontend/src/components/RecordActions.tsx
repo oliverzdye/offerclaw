@@ -58,16 +58,16 @@ function actionError(status: number, detail?: string) {
 
 type Decision = 'approved' | 'rejected' | 'retry' | 'confirmed' | 'manual-sent'
 
-export function useRecordActions(onSaved: (ids: number[]) => void, platform?: string) {
+export function useRecordActions(onSaved: (ids: number[]) => void) {
   const { dialog, confirmDelivery, checking } = useDeliveryConfirm()
   const confirm = useConfirm()
-  const { refreshStats } = useStats()
+  const { stats, available, refreshStats } = useStats()
   const [notice, setNotice] = useState<Notice | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const locked = checking || submitting || !!dialog || !!confirm.dialog
   const warn = (text: string) => setNotice({ text, error: true })
 
-  async function submit(decision: Decision, ids: number[], dry_run?: boolean) {
+  async function submit(decision: Decision, ids: number[], dry_run?: boolean, platform?: keyof typeof platforms) {
     if (readOnly || !ids.length || submitting) return
     setSubmitting(true)
     setNotice(null)
@@ -80,14 +80,22 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     try {
       const response = await apiFetch(import.meta.env.BASE_URL + url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...((retry || decision === 'approved') && stats.task_key ? {'X-Mistfold-Task':stats.task_key} : {}),
+        },
         body: verified || manual ? undefined : JSON.stringify({
           record_ids: ids, dry_run,
-          ...(retry ? { platform: platform || undefined } : { decision }),
+          ...(retry ? { platform } : { decision }),
         }),
       })
       const data = await response.json()
       if (!response.ok || data?.success !== true) {
+        if (response.status === 409 && data?.detail === '任务已变化，请核对当前进度后再操作') {
+          setNotice({ text:'任务已变化，本次没有提交。请核对工作台进度后重新确认。', error:true, link:'dashboard' })
+          void refreshStats()
+          return
+        }
         if (response.status === 409 && data?.detail === bossLoginRequired) {
           setNotice({ text: '尚未提交。请前往工作台，在专用 Chrome 中登录 BS 并确认后再提交。', error: true, link: 'dashboard' })
           void refreshStats()
@@ -111,10 +119,19 @@ export function useRecordActions(onSaved: (ids: number[]) => void, platform?: st
     }
   }
 
-  function send(ids: number[], retry: boolean, summary: string, boss: boolean) {
+  function send(ids: number[], retry: boolean, summary: string, platform: keyof typeof platforms) {
     if (locked || readOnly) return
+    if (!available || stats.task_running || stats.boss_check_phase) {
+      const text = !available ? '暂时无法确认任务进度，请稍后再试。'
+        : stats.boss_check_phase ? '请先在工作台确认或关闭 BS 登录窗口，再提交所选岗位。'
+        : '当前任务尚未结束，请等任务结束后再提交所选岗位。'
+      setNotice({ text, error:true, link:'dashboard' })
+      void refreshStats()
+      return
+    }
     setNotice(null)
-    void confirmDelivery(ids, (confirmed, dry) => submit(retry ? 'retry' : 'approved', confirmed, dry), warn, summary, boss)
+    void confirmDelivery(ids, (confirmed, dry) => submit(retry ? 'retry' : 'approved', confirmed, dry, platform),
+      warn, summary, platform === 'boss')
   }
 
   function dismiss(ids: number[], summary: string) {

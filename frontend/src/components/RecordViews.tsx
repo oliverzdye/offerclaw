@@ -1,6 +1,7 @@
-import { type ReactNode } from 'react'
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowRight, ChevronLeft, ChevronRight, Loader2, RefreshCw, Search } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Link, useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom'
+import { ArrowRight, ChevronLeft, ChevronRight, Loader2, RefreshCw, Search, X } from 'lucide-react'
+import Choice from './Choice'
 import { readOnly } from './RecordActions'
 import { platforms } from '../platforms'
 import './records.css'
@@ -14,13 +15,13 @@ function positive(value: string | null) {
 
 // Only the list that was used to open a dialog is a safe Back target.
 // A link from the dashboard (or a bookmark) closes onto its own list.
-export function useRecordRoute() {
+export function useRecordRoute(returnPage?: number) {
   const [params, setParams] = useSearchParams()
   const { state } = useLocation()
   const navigate = useNavigate()
   const page = positive(params.get('page')) || 1
   const recordId = positive(params.get('record'))
-  const search = typeof state?.reviewSearch === 'string' ? state.reviewSearch : ''
+  const search = typeof state?.recordSearch === 'string' ? state.recordSearch : ''
 
   function change(values: Record<string, string>, replace = false, nextState = state) {
     const next = new URLSearchParams(params)
@@ -35,14 +36,51 @@ export function useRecordRoute() {
 
   return {
     params, page, recordId, search,
+    replace: (values: Record<string, string>) => change(values, true),
     setPage: (value: number, replace = false) => change({ page: value > 1 ? String(value) : '' }, replace),
     open: (id: number) => change({ record: String(id) }, false, { ...state, fromRecordList: true }),
-    close: () => state?.fromRecordList ? navigate(-1) : change({ record: '' }, true),
+    close: () => state?.fromRecordList ? navigate(-1) : change({
+      record: '', ...(returnPage && { page: returnPage > 1 ? String(returnPage) : '' }),
+    }, true),
     // Keep free text out of URLs and preserve it on browser Back.
     filter: (values: Record<string, string>, text = search) => change(
-      { ...values, page: '', record: '' }, text !== search, { reviewSearch: text },
+      { ...values, page: '', record: '' }, text !== search, { recordSearch: text },
     ),
   }
+}
+
+export function useRecordFilters() {
+  const route = useRecordRoute()
+  const navigation = useNavigationType()
+  const [search, setSearch] = useState(route.search)
+  // The router defers navigation. Keep typing synchronous, including IME composition.
+  useEffect(() => {
+    if (navigation !== 'REPLACE') setSearch(route.search)
+  }, [navigation, route.search])
+  return {
+    ...route, search, filtering: search !== route.search,
+    filter(values: Record<string, string>, text = search) {
+      setSearch(text)
+      route.filter(values, text)
+    },
+  }
+}
+
+export function RecordSearch({ value, onChange, disabled }: {
+  value: string
+  onChange: (value: string) => void
+  disabled: boolean
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  return (
+    <div className="record-search">
+      <Search size={17} />
+      <input ref={input} className="input" aria-label="搜索职位、公司或地点" placeholder="职位、公司或地点"
+        disabled={disabled} value={value} onChange={e => onChange(e.target.value)} />
+      {value && <button className="icon-button" disabled={disabled} aria-label="清空搜索"
+        onClick={() => { onChange(''); input.current?.focus() }}><X size={16} /></button>}
+    </div>
+  )
 }
 
 export function RecordPage({ review, children }: { review?: boolean; children: ReactNode }) {
@@ -128,13 +166,20 @@ export function RecordState({ loading, failed, refresh, review = false, currentO
   )
 }
 
-export function Pagination({ page, pages, onPage, disabled }: {
+export type PaginationProps = {
   page: number
   pages: number
   onPage: (page: number) => void
   disabled: boolean
-}) {
+}
+
+export function Pagination({ page, pages, onPage, disabled, jump }: PaginationProps & { jump?: boolean }) {
   if (pages <= 1) return null
+  if (jump) return (
+    <Choice label="跳转页码" triggerLabel={'第 ' + page + ' / ' + pages + ' 页'}
+      value={String(page)} disabled={disabled} onChange={value => onPage(Number(value))}
+      options={Array.from({ length: pages }, (_, i) => ({ value: String(i + 1), label: '第 ' + (i + 1) + ' 页' }))} />
+  )
   return (
     <div className="record-pages">
       第 {page} / {pages} 页

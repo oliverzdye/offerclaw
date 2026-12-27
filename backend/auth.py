@@ -44,6 +44,11 @@ def digest(token):
     return hashlib.sha256(token.encode()).digest()
 
 
+def view_marker(token):
+    """Identify the session that opened a tab. This cannot authenticate a request."""
+    return hashlib.sha256(b"mistfold-view:" + token.encode()).hexdigest()[:32]
+
+
 def identify(token):
     if not token:
         return None
@@ -117,8 +122,11 @@ async def authenticate(data: Credentials, request: Request, response: Response):
 
 
 @router.get("/me")
-async def me(request: Request):
-    user = identify(request.cookies.get(COOKIE))
+async def me(request: Request, response: Response):
+    token = request.cookies.get(COOKIE)
+    user = identify(token)
+    if user:
+        response.headers["X-Mistfold-Session"] = view_marker(token)
     return {"email": user[1] if user else None}
 
 

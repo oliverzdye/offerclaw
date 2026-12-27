@@ -26,9 +26,18 @@ async function fixture(page: Page, jobs = Array.from({ length: 18 }, (_, i) => j
     if (path === '/api/config') return route.fulfill({json:{apply:{dry_run:true}}})
     if (path === '/api/stats') return route.fulfill({json:{pending_review_count:jobs.length,latest_pending_review_count:1}})
     if (path === '/api/review/pending') return route.fulfill({json:{records:jobs}})
-    if (path === '/api/records') {
+    if (path === '/api/records' || path === '/api/records_retryable_ids') {
+      const search = url.searchParams
+      const q = search.get('q')?.toLowerCase() || ''
+      const status = search.get('status') || search.get('include_status')
+      const platform = search.get('platform')
+      const filtered = jobs.filter(row => (!status || status === row.status) &&
+        (!platform || row.job_url.includes(platform === 'boss' ? 'zhipin.com/' : 'liepin.com/')) &&
+        row.applied_at.startsWith(search.get('date') || '') &&
+        [row.company,row.job_title,row.location].some(field => field.toLowerCase().includes(q)))
+      if (path === '/api/records_retryable_ids') return route.fulfill({json:{search_applied:!!q,record_ids:filtered.map(row => row.id)}})
       const offset = (Number(url.searchParams.get('page')) - 1) * 15
-      return route.fulfill({json:{records:jobs.slice(offset, offset + 15),total_pages:Math.ceil(jobs.length / 15),total:jobs.length}})
+      return route.fulfill({json:{search_applied:!!q,records:filtered.slice(offset, offset + 15),total_pages:Math.ceil(filtered.length / 15),total:filtered.length}})
     }
     if (path.endsWith('/description')) return route.fulfill({json:{description:''}})
     const row = jobs.find(job => path === '/api/records/' + job.id)
@@ -116,6 +125,166 @@ test('mixed review selection keeps only the chosen platform before a confirmed s
     expect(posts).toEqual([['/api/review/decision',{record_ids:[2,4,6,8,10,12,14,16,18],decision:'approved',dry_run:true}]])
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
   }
+})
+
+test('review blocks a busy workspace and preserves selection on a changed task', async ({page}) => {
+  await fixture(page, [job(1)])
+  let finish!: () => void
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  let busy = true
+  await page.route('**/api/stats', async route => {
+    // The busy action requests a fresh status. Complete that request only
+    // after the user has seen the notice, without racing the polling timer.
+    if (!busy) await finished
+    return route.fulfill({json:{pending_review_count:1, task_key:'original', task_running:busy}})
+  })
+  const submissions: string[] = []
+  await page.route('**/api/review/decision', route => {
+    submissions.push(route.request().headers()['x-mistfold-task'])
+    return route.fulfill({status:409,json:{detail:'任务已变化，请核对当前进度后再操作'}})
+  })
+  await page.goto('/review')
+  await expect(page.getByLabel('任务运行中')).toHaveCount(1)
+  busy = false
+  const check = page.getByRole('checkbox', {name:'选择 产品经理 1'})
+  await check.check()
+  const send = page.locator('.record-selection').getByRole('button',{name:'通过并投递'})
+  await send.click()
+  await expect(page.locator('.record-notice')).toContainText('当前任务尚未结束')
+  expect(submissions).toEqual([])
+  finish()
+  await expect(page.getByLabel('任务运行中')).toHaveCount(0)
+  await send.click()
+  await page.getByRole('button', {name:'开始模拟'}).click()
+  await expect(page.locator('.record-notice')).toContainText('本次没有提交')
+  await expect(check).toBeChecked()
+  expect(submissions).toEqual(['original'])
+})
+
+test('large review queues support direct page jumps and keep checks through sorting and detail Back', async ({page}) => {
+  const {posts} = await fixture(page, Array.from({length:408}, (_,i) => job(i + 1)))
+  for (const width of [1440,390,320]) {
+    await page.setViewportSize({width,height:width === 320 ? 568 : 844})
+    await page.goto('/review')
+    const jump = page.getByRole('combobox', {name:'跳转页码'})
+    await expect(jump).toBeInViewport()
+    await jump.press('End')
+    await jump.press('Enter')
+    await expect(page).toHaveURL('/review?page=28')
+    const check = page.getByRole('checkbox', {name:'选择 产品经理 408'})
+    await check.check()
+    await page.getByRole('combobox', {name:'排序方式'}).click()
+    await page.getByRole('option', {name:'最新优先'}).click()
+    await expect(page.locator('.record-job').first()).toHaveText('产品经理 408')
+    await expect(check).toBeChecked()
+    await page.locator('.record-job').first().click()
+    await expect(page.getByRole('dialog')).toContainText('产品经理 408')
+    await page.goBack()
+    await expect(check).toBeChecked()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+  }
+  expect(posts).toEqual([])
+})
+
+test('a deep review link returns to the exact job and a new search from page 27 survives Back', async ({page}) => {
+  await fixture(page, Array.from({length:408}, (_,i) => job(i + 1)))
+  await page.setViewportSize({width:390,height:844})
+  await page.goto('/review?record=405')
+  await expect(page.getByRole('dialog')).toContainText('产品经理 405')
+  await page.keyboard.press('Escape')
+  await expect(page).toHaveURL('/review?page=27')
+  const job405 = page.getByRole('button',{name:'产品经理 405',exact:true})
+  await expect(job405).toBeInViewport()
+  await expect(job405).toBeFocused()
+  const input = page.getByRole('textbox',{name:'搜索职位、公司或地点'})
+  await input.fill('405')
+  await expect(page).toHaveURL('/review')
+  await job405.click()
+  await expect(page.getByRole('dialog')).toContainText('产品经理 405')
+  await page.goBack()
+  await expect(input).toHaveValue('405')
+  await expect(page.locator('.record-job')).toHaveCount(1)
+})
+
+test('a service that ignores search never offers unfiltered jobs for bulk retry', async ({page}) => {
+  await fixture(page)
+  await page.route('**/api/records?*', route => route.fulfill({json:{
+    records:[{...job(1),status:'failed'}],total:40,total_pages:3,
+  }}))
+  await page.goto('/history?status=failed&platform=BS')
+  await page.getByRole('textbox',{name:'搜索职位、公司或地点'}).fill('另一家公司')
+  await expect(page.getByRole('alert')).toContainText('请清空搜索')
+  await expect(page.locator('.record-table')).toHaveCount(0)
+  await page.getByRole('button',{name:'清空搜索'}).click()
+  await expect(page.locator('.record-table')).toBeVisible()
+})
+
+test('history search resets pages and restricts cross-page retry to the same literal query', async ({page}) => {
+  const jobs = Array.from({length:420}, (_,i) => ({
+    ...job(i + 1), status:'failed', company:(i + 1) % 20 ? '示例 XYZA' : '示例 _%A',
+  }))
+  const {posts} = await fixture(page,jobs)
+  await page.setViewportSize({width:390,height:844})
+  const url = '/history?status=failed&date=2026-12-25&platform=BS'
+  await page.goto(url + '&page=28')
+  await page.getByRole('checkbox',{name:'选择本页'}).check()
+  const input = page.getByRole('textbox',{name:'搜索职位、公司或地点'})
+  await input.fill(' _%a ')
+  await expect(page.locator('.record-selection')).toHaveCount(0)
+  await expect(page).toHaveURL(url)
+  await expect(page.locator('.record-summary')).toContainText('共 21 条')
+  const ids = page.waitForRequest(r => r.url().includes('/api/records_retryable_ids?'))
+  await page.getByRole('button',{name:'跨页全选可重投'}).click()
+  expect(Object.fromEntries(new URL((await ids).url()).searchParams)).toEqual({
+    platform:'boss', date:'2026-12-25', include_status:'failed', q:'_%a',
+  })
+  await page.getByRole('combobox',{name:'跳转页码'}).click()
+  await page.getByRole('option',{name:'第 2 页'}).click()
+  await page.getByRole('button',{name:'查看详情 产品经理 420'}).click()
+  await expect(page.getByRole('dialog')).toContainText('产品经理 420')
+  await page.goBack()
+  await expect(page).toHaveURL(url + '&page=2')
+  await expect(input).toHaveValue(' _%a ')
+  await expect(page.getByText('已选 21 条')).toBeVisible()
+  await page.getByRole('button',{name:'再次投递'}).click()
+  await expect(page.getByRole('dialog')).toContainText('含其他页 15 条')
+  expect(posts).toEqual([])
+  await page.getByRole('button',{name:'开始模拟'}).click()
+  await expect(page.locator('.record-notice')).toContainText('已开始模拟投递')
+  expect(posts).toEqual([['/api/records/retry',{
+    record_ids:Array.from({length:21}, (_,i) => 20 * (i+1)), dry_run:true, platform:'boss',
+  }]])
+  await page.getByRole('button',{name:'清空搜索'}).click()
+  await expect(page).toHaveURL(url)
+  await expect(page.locator('.record-summary')).toContainText('共 420 条')
+  await expect(input).toBeFocused()
+})
+
+test('history narrows mixed channels across pages and retains checks after a single retry', async ({page}) => {
+  const jobs = Array.from({length:18}, (_,i) => ({...job(i + 1, i % 2 ? 'LP' : 'BS'), status:'failed'}))
+  const {posts} = await fixture(page, jobs)
+  await page.setViewportSize({width:320,height:568})
+  await page.goto('/history?status=failed')
+  await page.getByRole('checkbox',{name:'选择本页'}).check()
+  await page.getByRole('button',{name:'下一页'}).click()
+  await page.getByRole('checkbox',{name:'选择 产品经理 18'}).check()
+  const bar = page.locator('.record-selection')
+  await expect(bar.getByRole('button',{name:'再次投递'})).toHaveCount(0)
+  await bar.getByRole('button',{name:'仅选 LP · 8'}).click()
+  await expect(bar).toContainText('含其他页 7 条')
+  await page.getByRole('button',{name:'查看详情 产品经理 18'}).click()
+  await page.getByRole('dialog').getByRole('button',{name:'再次投递'}).click()
+  await page.getByRole('button',{name:'开始模拟'}).click()
+  await expect(bar).toContainText('已选 7 条')
+  await bar.getByRole('button',{name:'再次投递'}).click()
+  await expect(page.getByRole('dialog')).toContainText('LP · 含其他页 7 条')
+  await page.getByRole('button',{name:'开始模拟'}).click()
+  await expect(bar).toHaveCount(0)
+  expect(posts).toEqual([
+    ['/api/records/retry',{record_ids:[18],dry_run:true,platform:'liepin'}],
+    ['/api/records/retry',{record_ids:[2,4,6,8,10,12,14],dry_run:true,platform:'liepin'}],
+  ])
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
 })
 
 test('editing a job survives a polling interval and accidental dismissal', async ({page}) => {

@@ -57,6 +57,63 @@ class WorkbenchIntegrity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await api.get_records(status="outcomes"))["total"], 5)
         self.assertEqual((await api.get_records())["total"], 9)
 
+    async def test_unreadable_matches_cannot_block_rescoring_or_enter_automatic_delivery(self):
+        with closing(api.get_db()) as db, db:
+            db.executemany("""INSERT INTO apply_records(job_title,company,match_input,session_id,job_url)
+                            VALUES('产品','示例',?,'search','https://www.zhipin.com/job_detail/1.html')""",
+                           [('{"description":"产品设计"}',), ('{',), ('[]',), ('{"description":true}',)])
+        self.assertEqual(await api.refresh_scores(), 1)
+        self.assertEqual((await api.job_description(1))["description"], "产品设计")
+        self.assertEqual(len(list(api.cached_boss_jobs("search"))), 1)
+        cfg = api.load_config()
+        for record_id in (2, 3, 4):
+            with self.assertRaises(api.HTTPException) as bad:
+                await api.job_description(record_id)
+            self.assertEqual(bad.exception.status_code, 409)
+            with closing(api.get_db()) as db:
+                row = dict(db.execute("SELECT * FROM apply_records WHERE id=?", (record_id,)).fetchone())
+            self.assertIsNone(row["match_result"])
+            self.assertFalse(api.validate_record_against_runtime_filters(cfg, row)[0])
+
+    async def test_history_search_and_bulk_selection_share_the_same_scope(self):
+        with closing(api.get_db()) as db, db:
+            db.executemany("""INSERT INTO apply_records(job_title, company, location, applied_at, job_url, status)
+                           VALUES(?, ?, ?, ?, ?, 'failed')""", [
+                ("AI 产品", "甲公司", "北京", "2026-12-03", "https://www.liepin.com/job/1.shtml"),
+                ("产品", "Ai_100%", None, "2026-12-03", "https://www.liepin.com/job/2.shtml"),
+                ("研发", "乙公司", "上海", "2026-12-03", "https://www.liepin.com/job/3.shtml"),
+                ("AI 产品", "丙公司", "上海", "2026-12-03", "https://www.zhipin.com/job_detail/4.html"),
+                ("AI 产品", "丙公司", "北京", "2026-12-02", "https://www.liepin.com/job/5.shtml"),
+            ])
+        for term, expected in [(" ai ", [2, 1]), ("上海", [3]), ("_100%", [2]), ("%", [2]),
+                               ("公司", [3, 1]), ("  ", [3, 2, 1]), ("未知", [])]:
+            filters = dict(date="2026-12-03", platform="liepin", q=term)
+            page = await api.get_records(**filters, status="failed", page_size=1)
+            selection = await api.get_retryable_record_ids(**filters, include_status="failed")
+            self.assertEqual(bool(page.get("search_applied")), bool(term.strip()))
+            self.assertEqual(bool(selection.get("search_applied")), bool(term.strip()))
+            self.assertEqual(page["total"], len(expected), term)
+            self.assertEqual([r["id"] for r in page["records"]], expected[:1])
+            self.assertEqual(selection["record_ids"], expected, term)
+
+    async def test_plan_edits_reject_outdated_lists_but_allow_retries(self):
+        first = dict(id="a", name="产品", keywords="产品", city_name="上海")
+        second = dict(id="b", name="设计", keywords="交互", city_name="北京")
+        original = dict(job_presets=[first], default_job_preset_id="a")
+        await api.update_presets(api.PresetUpdate(**original))
+        previous = (await api.get_config())["search"]
+        previous["job_presets"][0]["liepin_links"] = ["derived"]
+        change = api.PresetUpdate(job_presets=[first, second], default_job_preset_id="b", previous=previous)
+        for _ in range(2):
+            self.assertTrue((await api.update_presets(change))["success"])
+        with self.assertRaises(api.HTTPException) as stale:
+            await api.update_presets(api.PresetUpdate(**original, previous=previous))
+        self.assertEqual(stale.exception.status_code, 409)
+        saved = api.load_config()["search"]
+        self.assertEqual(saved["job_presets"], [first, second])
+        self.assertEqual(saved["default_job_preset_id"], "b")
+        self.assertNotIn("previous", saved)
+
     async def test_bulk_and_filtered_history_use_the_same_verified_platform(self):
         urls = [
             "https://www.liepin.com/job/1.shtml?ref=zhipin.com/job_detail/x.html",

@@ -3,7 +3,7 @@ import { Check, ChevronRight, Copy, ExternalLink, MessageSquare, Send, X } from 
 import { Link } from 'react-router-dom'
 import type { ReviewRecord } from '../types'
 import { recordPlatform, readOnly, type useRecordActions } from './RecordActions'
-import { singleChannel, useRecordRoute } from './RecordViews'
+import { Pagination, type PaginationProps, singleChannel, useRecordRoute } from './RecordViews'
 import { useConfirm } from './Confirm'
 import MatchDetails, { useRecordDraft } from './MatchDetails'
 import { bossFallbackGreeting, platforms, platformText, usesBossCommonGreeting } from '../platforms'
@@ -173,7 +173,7 @@ type Props = {
   onUpdate: (row: ReviewRecord) => void
   rows: ReviewRecord[]
   allRows?: ReviewRecord[]
-  selectionPlatform?: string
+  selectionChannels?: ReadonlyMap<number, ReturnType<typeof recordPlatform>>
   linkedDetail?: ReviewRecord
   selectByPlatform?: boolean
   count: number
@@ -183,14 +183,26 @@ type Props = {
   onSelectAll?: () => void
   actions: ReturnType<typeof useRecordActions>
   disabled: boolean
-  pages: React.ReactNode
+  pagination: PaginationProps
 }
 
 export default function RecordTable({
-  onUpdate, rows, allRows = rows, selectionPlatform, linkedDetail, selectByPlatform, count, scope, selected, onSelect, onSelectAll, actions, disabled, pages,
+  onUpdate, rows, allRows = rows, selectionChannels, linkedDetail, selectByPlatform, count, scope, selected, onSelect, onSelectAll, actions, disabled, pagination,
 }: Props) {
-  const { recordId, open, close } = useRecordRoute()
+  const { recordId, open, close } = useRecordRoute(scope === 'pending' ? pagination.page : undefined)
   const detail = linkedDetail || rows.find(row => row.id === recordId)
+  const table = useRef<HTMLTableElement>(null)
+  const lastDetail = useRef<number>()
+  useLayoutEffect(() => {
+    const previous = lastDetail.current
+    lastDetail.current = detail?.id
+    if (!previous || detail) return
+    // A deep link has no opener for the browser to focus when the dialog closes.
+    const row = table.current?.querySelector('tr[data-record="' + previous + '"]')
+    if (!row || row.contains(document.activeElement)) return
+    row.querySelector<HTMLButtonElement>('.record-job')?.focus({ preventScroll: true })
+    row.scrollIntoView({ block: 'center' })
+  }, [detail])
   const review = scope === 'pending'
   const checked = new Set(selected)
   const canSelect = !!scope && !readOnly
@@ -203,14 +215,17 @@ export default function RecordTable({
   const selectedElsewhere = selected.length - rows.filter(row => checked.has(row.id)).length
   const selectionBar = useRef<HTMLDivElement>(null)
   const byPlatform: Record<keyof typeof platforms, number[]> = { boss: [], liepin: [] }
-  if (review && selected.length) {
-    for (const row of allRows) {
-      if (!checked.has(row.id)) continue
-      const channel = recordPlatform(row.job_url)
-      if (channel) byPlatform[channel].push(row.id)
-    }
+  const known = new Map(allRows.map(row => [row.id, row]))
+  if (linkedDetail) known.set(linkedDetail.id, linkedDetail)
+  function channelOf(id: number) {
+    const row = known.get(id)
+    return row ? recordPlatform(row.job_url) : selectionChannels?.get(id) || ''
   }
-  const invalid = review ? selected.length - byPlatform.boss.length - byPlatform.liepin.length : 0
+  for (const id of selected) {
+    const channel = channelOf(id)
+    if (channel) byPlatform[channel].push(id)
+  }
+  const invalid = selected.length - byPlatform.boss.length - byPlatform.liepin.length
   const needsChannel = !!invalid || !!(byPlatform.boss.length && byPlatform.liepin.length)
   useLayoutEffect(() => {
     const bar = selectionBar.current
@@ -233,15 +248,15 @@ export default function RecordTable({
 
   function decide(ids: number[], ignore = false) {
     const wanted = new Set(ids)
-    const targets = linkedDetail && wanted.has(linkedDetail.id) ? [linkedDetail] : allRows.filter(row => wanted.has(row.id))
+    const targets = ids.flatMap(id => known.get(id) || [])
     if (targets.some(row => row.manual_only)) return actions.warn('手动导入的职位请在详情中单独处理。')
-    const channels = new Set(targets.map(row => recordPlatform(row.job_url)))
+    const channels = new Set(ids.map(channelOf))
     const missing = targets.length < ids.length
     if (missing && review) return actions.warn('有记录已处理，请刷新后重新选择。')
-    if (missing && (selectionPlatform === 'boss' || selectionPlatform === 'liepin')) channels.add(selectionPlatform)
     if (!ignore && channels.has('')) return actions.warn('部分职位缺少有效链接，请取消选择后再试。')
     if (!ignore && channels.size !== 1) return actions.warn('请选择同一平台的职位，可先按平台筛选再批量投递。')
 
+    const [platform] = channels
     const channel = [...channels].map(key => key && platforms[key]).filter(Boolean).join('、')
     const companies = new Set(targets.map(row => row.company).filter(Boolean))
     const company = companies.size > 2 ? companies.size + ' 家公司' : [...companies].join('、')
@@ -250,7 +265,7 @@ export default function RecordTable({
       elsewhere > 0 && !linkedDetail && '含其他页 ' + elsewhere + ' 条']
       .filter(Boolean).join(' · ')
     if (ignore) actions.dismiss(ids, summary)
-    else actions.send(ids, !review, summary, channels.has('boss'))
+    else if (platform) actions.send(ids, !review, summary, platform)
   }
 
   const dialog = detail && (
@@ -267,6 +282,7 @@ export default function RecordTable({
     <>
       <div className="record-summary">
         <span>共 <strong>{count}</strong> 条</span>
+        <Pagination {...pagination} jump />
         {canSelect && (selectableRows.length > 0 || onSelectAll || selectByPlatform) && <div>
           {selectableRows.length > 0 && (
             <label>
@@ -283,7 +299,7 @@ export default function RecordTable({
         </div>}
       </div>
 
-      <table className={'record-table' + (review ? ' is-review' : '')}>
+      <table ref={table} className={'record-table' + (review ? ' is-review' : '')}>
         <thead>
           <tr>
             <th>职位 / 公司</th>
@@ -300,7 +316,7 @@ export default function RecordTable({
             const platform = recordPlatform(row.job_url)
             const active = checked.has(row.id)
             return (
-              <tr key={row.id} className={active ? 'is-selected' : undefined}>
+              <tr key={row.id} data-record={row.id} className={active ? 'is-selected' : undefined}>
                 <td className="record-title">
                   <div>
                     {canSelect && selectableRows.length > 0 && !selectable(row) && <span className="record-indent" />}
@@ -356,7 +372,7 @@ export default function RecordTable({
           })}
         </tbody>
       </table>
-      {pages}
+      <Pagination {...pagination} />
 
       {canSelect && selected.length > 0 && (
         <div ref={selectionBar} className={'record-selection' + (needsChannel ? ' is-split' : '')}>

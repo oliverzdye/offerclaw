@@ -819,6 +819,38 @@ test('BS lost login blocks submission and retry with a link back to the workbenc
   expect(posts).toEqual(['/api/review/decision','/api/records/retry'])
 })
 
+test('a stop dialog stays bound to its original task across a live refresh', async ({page})=>{
+  await prepareReadOnly(page)
+  const base = await (await page.request.get('/api/stats')).json()
+  let state = {...base, task_running:true, task_phase:'searching', task_key:'first'}
+  const attempts: string[] = []
+  await page.route('**/api/stats', r=>r.fulfill({json:state}))
+  await page.route('**/api/task/stop', r=>{
+    const key = r.request().headers()['x-mistfold-task']
+    attempts.push(key)
+    if (key !== state.task_key) {
+      return r.fulfill({status:409, json:{detail:'任务已变化，请核对当前进度后再操作'}})
+    }
+    state = {...base, task_phase:'stopped', task_key:'idle'}
+    return r.fulfill({json:{success:true}})
+  })
+  await page.goto('/dashboard')
+  const panel = page.locator('.launch')
+  const stop = panel.getByRole('button',{name:'停止任务',exact:true})
+  const accept = page.getByRole('dialog').getByRole('button',{name:'停止任务'})
+  await stop.click()
+  state = {...state, task_key:'second', task_phase:'paused', task_paused:true}
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))
+  await expect(panel.locator('h2')).toContainText('暂停')
+  await accept.click()
+  await expect(page.getByText(/本次操作未执行/)).toBeVisible()
+  await expect(panel.getByRole('button',{name:'继续任务'})).toBeVisible()
+  await stop.click()
+  await accept.click()
+  await expect(stop).toHaveCount(0)
+  expect(attempts).toEqual(['first','second'])
+})
+
 test('BS can stop an interrupted task without resuming it or losing access to saved jobs', async ({page})=>{
   await prepareReadOnly(page)
   const config = await (await page.request.get('/api/config')).json()

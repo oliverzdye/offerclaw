@@ -1,4 +1,4 @@
-import { apiFetch } from '../apiFetch'
+import { apiFetch, workspaceProtocols } from '../apiFetch'
 import { useEffect, useState } from 'react'
 import { useStats } from '../contexts/StatsContext'
 import type { LogEntry } from '../types'
@@ -28,7 +28,7 @@ export function useWebSocket() {
     function connect() {
       const url = new URL(import.meta.env.BASE_URL + 'ws/logs', location.href)
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-      socket = new WebSocket(url)
+      socket = new WebSocket(url, workspaceProtocols())
       socket.onopen = () => {
         backoff = 1500
         setConnected(true)

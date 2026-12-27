@@ -6,7 +6,7 @@ import { useConfirm } from '../components/Confirm'
 import { Jobs } from './config/Jobs'
 import { Delivery, Filters } from './config/Options'
 import {
-  api, cloud, differs, emptyPreset, fromServer, invalidSettings, normalizeFilter, normalizeSearch,
+  api, cloud, differs, emptyPreset, fromServer, invalidSettings, mergePlans, normalizeFilter, normalizeSearch, plans,
   readSettings, restoreEdits, settingsEdits, singleChannel, validPreset, type AppConfig, type Preset, type Tab,
 } from './config/model'
 import './config/config.css'
@@ -21,7 +21,7 @@ const tabs = [
 // to another account, or replace a recently uploaded file with an old one.
 type Draft = {
   owner: string
-  search?: AppConfig['search']
+  search?: { current: AppConfig['search']; previous: AppConfig['search'] }
   settings: ReturnType<typeof settingsEdits>
   job: Preset | null
 }
@@ -60,11 +60,19 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
   const routeTab = add ? 'search' : tabs.find(tab => tab.id === params.get('tab'))?.id || 'search'
   const [active, setActive] = useState<Tab>(routeTab)
   useEffect(() => setActive(routeTab), [routeTab])
-  const [restored, setRestored] = useState(() => pending?.owner === owner ? pending : null)
-  const [saved, setSaved] = useState(initial)
+  const [restored, setRestored] = useState(() => {
+    if (pending?.owner !== owner) return null
+    // An in-flight save may already have succeeded while we were away.
+    if (pending.search && !differs(plans(pending.search.current), plans(initial.search))) {
+      return { ...pending, search: undefined }
+    }
+    return pending
+  })
+  const [saved, setSaved] = useState(() => ({ ...initial, search: restored?.search?.previous ?? initial.search }))
+  const [conflict, setConflict] = useState(() => differs(plans(saved.search), plans(initial.search)) ? initial.search : null)
   const [config, setConfig] = useState<AppConfig>(() => ({
     ...restoreEdits(initial, restored?.settings),
-    search: restored?.search ?? initial.search,
+    search: restored?.search?.current ?? initial.search,
   }))
   const [draft, setDraft] = useState<Preset | null>(() => restored?.job ||
     (add || !config.search.job_presets.length ? emptyPreset(config.search.city_name) : null))
@@ -86,28 +94,30 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
     if (focusInvalid.current) {
       focusInvalid.current = false
       document.querySelector<HTMLElement>('.cfg [aria-invalid=true]')?.focus()
+    } else if (active === 'search' && requested && !add) {
+      document.querySelector('.cfg-job[data-requested]')?.scrollIntoView({ block: 'nearest' })
     } else {
       window.scrollTo(0, 0)
     }
-  }, [active])
+  }, [active, requested, add])
 
   const invalid = invalidSettings(config)
   const invalidSearch = !config.search.job_presets.every(validPreset)
   const dirty = {
-    search: differs(normalizeSearch(config.search), saved.search),
+    search: differs(plans(config.search), plans(saved.search)),
     filter: differs(config.filter, saved.filter),
     apply: differs(config.apply, saved.apply),
   }
   const dirtySettings = dirty.filter || dirty.apply
   const dirtyJob = !!draft && !!(draft.name || draft.keywords || draft.city_name !== (config.search.city_name || '北京'))
   const hasDraft = dirtySettings || dirty.search || dirtyJob
-  const returnId = addedId || config.search.job_presets.find(job => job.id === requested)?.id
+  const returnId = config.search.job_presets.find(job => job.id === (addedId || requested))?.id
   const dashboard = returnId ? '/dashboard?preset=' + encodeURIComponent(returnId) : '/dashboard'
 
   useEffect(() => {
     pending = hasDraft ? {
       owner, job: dirtyJob ? draft : null,
-      ...(dirty.search && { search: config.search }),
+      ...(dirty.search && { search: { current: config.search, previous: saved.search } }),
       settings: settingsEdits(config, saved),
     } : null
   }, [owner, config, saved, draft, dirtyJob, dirty.search, dirty.filter, dirty.apply, hasDraft])
@@ -136,11 +146,15 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
     setBusy('jobs')
     setJobError(false)
     try {
-      const { job_presets, default_job_preset_id } = snapshot
+      const body = JSON.stringify({ ...plans(snapshot), previous: plans(saved.search) })
       const result = await apiFetch(api + 'config/jobs', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_presets, default_job_preset_id }), keepalive: true,
+        body, keepalive: new Blob([body]).size < 65536,
       })
+      if (result.status === 409) {
+        setConflict((await readSettings()).search)
+        return
+      }
       if (!result.ok || !(await result.json()).success) throw new Error()
       setSaved(current => ({ ...current, search: snapshot }))
       // New plans inherit the saved default city. Keep the raw fields while
@@ -157,7 +171,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
   }
 
   useEffect(() => {
-    if (busy || jobError || !dirty.search || invalidSearch) return
+    if (busy || jobError || conflict || !dirty.search || invalidSearch) return
     if (immediate.current) {
       immediate.current = false
       void saveJobs(config.search)
@@ -188,7 +202,24 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
       window.removeEventListener('popstate', flush)
       document.removeEventListener('focusout', leaveFields)
     }
-  }, [config.search, dirty.search, invalidSearch, busy, jobError])
+  }, [config.search, dirty.search, invalidSearch, busy, jobError, conflict])
+
+  function reconcile(latest: AppConfig['search']) {
+    ask({
+      title: '合并搜索方案？',
+      detail: '保留其他页面的列表、顺序和默认方案，合入本页新增和修改的方案。双方都改过的方案会另存副本。本页的删除、排序和默认选择需重新设置。',
+      action: '确认合并',
+      accept: () => {
+        const merged = mergePlans(plans(saved.search), config.search, latest)
+        setSaved(current => ({ ...current, search: latest }))
+        setConfig(current => ({ ...current, search: merged.search }))
+        if (merged.copyId) setAddedId(merged.copyId)
+        setConflict(null)
+        setSavedJobs(true)
+        immediate.current = true
+      },
+    })
+  }
 
   function discard() {
     ask({
@@ -266,15 +297,20 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
 
   const status = <div className={dirtySettings ? 'cfg-job-status' : 'cfg-job-status cfg-sticky'} role="status">
     {invalidSearch ? <span className="cfg-error">请检查搜索方案，修改尚未保存。</span>
+      : conflict ? <>
+          <span className="cfg-error">其他页面已更新搜索方案。本页修改已保留，尚未保存。</span>
+          <button className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => reconcile(conflict)}>合并方案</button>
+        </>
       : jobError ? <>
           <span className="cfg-error">暂时无法保存，修改已保留。</span>
           <button className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => saveJobs(config.search)}>重试保存</button>
         </>
       : dirty.search || busy === 'jobs' ? <span className="cfg-hint">正在保存搜索方案…</span>
-      : savedJobs && !draft && (config.search.job_presets.length
+      : savedJobs && !draft ? (config.search.job_presets.length
         ? dirtySettings ? <span className="cfg-success">搜索方案已保存</span>
           : <Link to={dashboard} className="btn btn-primary"><CheckCircle2 size={16} />方案已保存，返回工作台<ArrowRight size={16} /></Link>
-        : <span className="cfg-success">搜索方案已删除</span>)}
+        : <span className="cfg-success">搜索方案已删除</span>)
+      : returnId && !draft && !dirtySettings && <Link to={dashboard} className="btn btn-secondary">返回工作台<ArrowRight size={16} /></Link>}
   </div>
 
   return <div className="cfg">
@@ -290,7 +326,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
           <Icon size={17} />{label}{(dirty[id] || (id === 'search' && dirtyJob)) && <span aria-hidden="true" className="cfg-dot" />}
         </button>)}
       </div>
-      {active === 'search' && <Jobs search={config.search} change={changeSearch} draft={draft}
+      {active === 'search' && <Jobs search={config.search} change={changeSearch} draft={draft} requested={requested}
         focus={add} status={status} changeDraft={next => {
           setDraft(next)
           if (!next && add) openTab('search')
@@ -312,7 +348,7 @@ function Editor({ owner, initial }: { owner: string; initial: AppConfig }) {
             : <span className="cfg-hint">暂无修改</span>}
         </div>
         {dirtySettings && <button className="btn btn-ghost btn-sm" disabled={!!busy} onClick={discard}>放弃修改</button>}
-        {feedback === 'saved' && !hasDraft && !busy
+        {(feedback === 'saved' || returnId || uploaded) && !hasDraft && !busy
           ? <Link to={dashboard} className="btn btn-primary">返回工作台<ArrowRight size={16} /></Link>
           : <button className="btn btn-primary" disabled={!!busy || (!dirtySettings && !invalid)} onClick={save}>
               {busy === 'config' ? <Loader2 size={17} className="animate-spin" /> : <Save size={17} />}

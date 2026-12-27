@@ -49,6 +49,8 @@ export function emptyPreset(city?: string): Preset {
   return { id: '', name: '', keywords: '', city_name: city || '北京' }
 }
 
+export const newPresetId = () => `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+
 export function normalizePreset(job: Preset): Preset {
   return {
     id: job.id,
@@ -76,6 +78,33 @@ export function normalizeSearch(search: AppConfig['search']) {
     ...search, job_presets, default_job_preset_id: current?.id || '',
     keywords: current?.keywords || '', city_name: city, city,
   }
+}
+
+// Only compare fields accepted by /config/jobs. Links and launch settings can
+// change independently without changing any plan.
+export function plans(search: AppConfig['search']) {
+  const { job_presets, default_job_preset_id } = normalizeSearch(search)
+  return { job_presets, default_job_preset_id }
+}
+
+export function mergePlans(previous: ReturnType<typeof plans>, edited: AppConfig['search'], latest: AppConfig['search']) {
+  const original = new Map(previous.job_presets.map(job => [job.id, job]))
+  const merged = new Map(latest.job_presets.map(job => [job.id, job]))
+  let copyId = ''
+  for (const job of plans(edited).job_presets) {
+    const before = original.get(job.id)
+    const remote = merged.get(job.id)
+    if (!differs(job, before) || !differs(job, remote)) continue
+    if (!differs(before, remote)) {
+      merged.set(job.id, job)
+    } else {
+      // The other editor changed or deleted this plan. Keep their version
+      // intact and make our copy identifiable in the workbench selector.
+      copyId = newPresetId()
+      merged.set(copyId, { ...job, id: copyId, name: job.name + '（副本）' })
+    }
+  }
+  return { search: normalizeSearch({ ...latest, job_presets: [...merged.values()] }), copyId }
 }
 
 export function normalizeFilter(filter: AppConfig['filter']) {
@@ -121,7 +150,7 @@ export function rangeError(pair: Limits, allowNoMaximum = false) {
 export const isWhole = (n: number) => Number.isSafeInteger(n) && n >= 0
 
 export function invalidSettings({ filter, apply }: AppConfig): 'filter' | 'apply' | null {
-  if (rangeError(filter.salary_range, true) || rangeError(filter.experience)) return 'filter'
+  if (rangeError(filter.salary_range, true) || rangeError(filter.experience, true)) return 'filter'
   if (!isWhole(apply.daily_limit) || !isWhole(apply.min_score) || apply.min_score > 100 ||
       rangeError(apply.delay_between) || !isWhole(apply.ai.max_message_length) || apply.ai.max_message_length < 1) {
     return 'apply'

@@ -22,6 +22,7 @@ export interface Stats {
   unconfirmed_count: number
   task_running: boolean
   task_paused: boolean
+  task_key?: string
   task_phase: string
   task_message: string
   delivery_check_id?: number | null

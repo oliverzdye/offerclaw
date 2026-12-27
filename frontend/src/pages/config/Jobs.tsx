@@ -1,7 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, Check, GripVertical, MapPin, Plus, Star, Trash2 } from 'lucide-react'
 import { useConfirm } from '../../components/Confirm'
-import { cityError, cloud, emptyPreset, normalizePreset, parseList, type AppConfig, type Preset } from './model'
+import { cityError, cloud, emptyPreset, newPresetId, normalizePreset, parseList, type AppConfig, type Preset } from './model'
 
 function NewJob({ draft, change, cancel, submit, focus }: {
   draft: Preset; change: (job: Preset) => void; cancel: () => void; submit: (job: Preset) => void; focus: boolean
@@ -25,7 +25,7 @@ function NewJob({ draft, change, cancel, submit, focus }: {
       if (input instanceof HTMLElement) input.focus()
       return
     }
-    submit({ ...normalized, id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` })
+    submit({ ...normalized, id: newPresetId() })
   }
 
   return <form className="cfg-add" onSubmit={add} noValidate>
@@ -66,9 +66,10 @@ type Props = {
   changeDraft: (job: Preset | null) => void
   status: ReactNode
   focus: boolean
+  requested: string | null
 }
 
-export function Jobs({ search, change, draft, changeDraft, status, focus }: Props) {
+export function Jobs({ search, change, draft, changeDraft, status, focus, requested }: Props) {
   const { ask, dialog } = useConfirm()
   const [dragging, setDragging] = useState('')
   const jobs = search.job_presets
@@ -119,6 +120,7 @@ export function Jobs({ search, change, draft, changeDraft, status, focus }: Prop
       const patch = (key: keyof Preset, raw: string) =>
         update(jobs.map(item => item.id === job.id ? { ...item, [key]: raw } : item), false)
       return <div key={job.id} className={`cfg-job${dragging === job.id ? ' cfg-dragging' : ''}`}
+        data-requested={job.id === requested || undefined}
         onDragOver={event => { if (dragging) event.preventDefault() }}
         onDrop={event => {
           if (!dragging) return
@@ -131,7 +133,7 @@ export function Jobs({ search, change, draft, changeDraft, status, focus }: Prop
             onDragStart={event => { event.dataTransfer.setData('text/plain', job.id); setDragging(job.id) }}>
             <GripVertical size={16} />
           </span>}
-          <span className="cfg-hint tabular-nums">方案 {index + 1}</span>
+          <span className="cfg-hint tabular-nums">{job.id === requested ? '本轮方案' : `方案 ${index + 1}`}</span>
           <div className="ml-auto flex items-center gap-1">
             {isDefault ? <span className="badge badge-primary"><Star size={13} />默认方案</span>
               : <button className="btn btn-sm btn-ghost" onClick={() => change({ ...search, default_job_preset_id: job.id }, true)}>
